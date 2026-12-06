@@ -34,10 +34,10 @@ from datetime import date, datetime, timedelta, timezone
 
 # ---------------------------------------------------------------- settings
 STAKE = 10.0                # paper $ per trade
-MAX_NO_PRICE = 0.95         # never pay more than this for NO
+MAX_NO_PRICE = 0.97         # never pay more than this for NO
 MIN_NO_PRICE = 0.50
-MIN_EDGE = 0.03             # model P(NO) - price - fee
-MAX_YES_PROB = 0.10         # model must give the bucket <= 10% chance
+MIN_EDGE = 0.02             # model P(NO) - price - fee
+MAX_YES_PROB = 0.15         # model must give the bucket <= 15% chance
 MIN_DIST_F = 4.0            # bucket at least 4F (2.2C) from the forecast
 SIGMA_INFLATE_TOMORROW = 1.5  # archived forecasts are short-range: widen for D+1
 SIGMA_INFLATE_TODAY = 1.2
@@ -105,7 +105,15 @@ def get_json(url, params=None, tries=6):
 
 # ---------------------------------------------------------------- polymarket
 def city_of(slug):
-    return slug.split("-on-")[0].replace("highest-temperature-in-", "")
+    """'nyc' for daily-high markets, 'nyc-low' for daily-low markets."""
+    base = slug.split("-on-")[0]
+    if base.startswith("lowest-temperature-in-"):
+        return base[len("lowest-temperature-in-"):] + "-low"
+    return base.replace("highest-temperature-in-", "")
+
+
+def var_for(city):
+    return "temperature_2m_min" if city.endswith("-low") else "temperature_2m_max"
 
 
 def station_of(event):
@@ -157,21 +165,24 @@ def bucket_value(lo, hi):
 
 def fetch_events(closed, days_back=0, days_ahead=3):
     now = datetime.now(timezone.utc)
-    params = {"tag_slug": "highest-temperature", "limit": 100, "closed": "true" if closed else "false"}
+    params = {"limit": 100, "closed": "true" if closed else "false"}
     if closed:
         params["end_date_min"] = (now - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
     else:
         params["end_date_min"] = (now - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
         params["end_date_max"] = (now + timedelta(days=days_ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    out, offset = [], 0
-    while offset < 5000:
-        page = get_json(f"{GAMMA}/events", {**params, "offset": offset})
-        if not page:
-            break
-        out += [e for e in page if e.get("slug", "").startswith("highest-temperature-in-")]
-        if len(page) < 100:
-            break
-        offset += 100
+    out = []
+    for tag in ("highest-temperature", "lowest-temperature"):
+        offset = 0
+        while offset < 5000:
+            page = get_json(f"{GAMMA}/events", {**params, "tag_slug": tag, "offset": offset})
+            if not page:
+                break
+            out += [e for e in page if e.get("slug", "").startswith(("highest-temperature-in-",
+                                                                     "lowest-temperature-in-"))]
+            if len(page) < 100:
+                break
+            offset += 100
     return out
 
 
@@ -189,9 +200,9 @@ def winner_value(event):
 
 
 # ---------------------------------------------------------------- forecasts
-def model_highs(lat, lon, start, end, unit):
-    """{model: {date_iso: daily max}} in the station's local calendar day."""
-    params = {"latitude": lat, "longitude": lon, "daily": "temperature_2m_max", "timezone": "auto",
+def model_highs(lat, lon, start, end, unit, var="temperature_2m_max"):
+    """{model: {date_iso: daily max (or min)}} in the station's local calendar day."""
+    params = {"latitude": lat, "longitude": lon, "daily": var, "timezone": "auto",
               "start_date": start.isoformat(), "end_date": end.isoformat(), "models": ",".join(MODELS),
               "temperature_unit": "fahrenheit" if unit == "F" else "celsius"}
     out, tz = {}, None
@@ -202,8 +213,7 @@ def model_highs(lat, lon, start, end, unit):
         tz = tz or d.get("timezone")
         days = d["daily"].get("time", [])
         for model in MODELS:
-            vals = d["daily"].get(f"temperature_2m_max_{model}") or (
-                d["daily"].get("temperature_2m_max") if len(MODELS) == 1 else None)
+            vals = d["daily"].get(f"{var}_{model}") or (d["daily"].get(var) if len(MODELS) == 1 else None)
             if not vals:
                 continue
             for day, v in zip(days, vals):
@@ -297,7 +307,8 @@ def load_calibration():
             continue
         lat, lon = STATIONS[info["station"]]
         days = sorted(info["days"])
-        fc, tz = model_highs(lat, lon, date.fromisoformat(days[0]), date.fromisoformat(days[-1]), info["unit"])
+        fc, tz = model_highs(lat, lon, date.fromisoformat(days[0]), date.fromisoformat(days[-1]), info["unit"],
+                             var_for(city))
         hist = [({m: v[d] for m, v in fc.items() if d in v}, a) for d, a in info["days"].items()]
         hist = [(f, a) for f, a in hist if f]
         cal = calibrate(hist)
@@ -305,7 +316,7 @@ def load_calibration():
             bias, weight, sigma = cal
             cities[city] = {"station": info["station"], "unit": info["unit"], "tz": tz, "bias": bias,
                             "weight": weight, "sigma": sigma, "n": len(hist)}
-            print(f"  {city:14s} {info['station']} n={len(hist):2d} sigma {sigma:.1f}°{info['unit']}", flush=True)
+            print(f"  {city:18s} {info['station']} n={len(hist):2d} sigma {sigma:.1f}°{info['unit']}", flush=True)
     os.makedirs(HOME, exist_ok=True)
     if not cities:
         print("Calibration failed (network?). Try again later.")
@@ -347,6 +358,8 @@ def scan(show_all=False, paper=True):
         now_local = local_now(c["tz"]) if c.get("tz") else None
         today = now_local.date() if now_local else date.today()
         if d == today:
+            if city.endswith("-low"):
+                continue  # the low is usually already past by morning
             if not now_local or now_local.hour >= TODAY_CUTOFF_HOUR:
                 continue
             inflate, floor_f = SIGMA_INFLATE_TODAY, SIGMA_FLOOR_TODAY_F
@@ -357,7 +370,7 @@ def scan(show_all=False, paper=True):
         key = (city, d)
         if key not in fc_cache:
             lat, lon = STATIONS[c["station"]]
-            fc, _ = model_highs(lat, lon, d, d, c["unit"])
+            fc, _ = model_highs(lat, lon, d, d, c["unit"], var_for(city))
             fc_cache[key] = {m: v[d.isoformat()] for m, v in fc.items() if d.isoformat() in v}
         mu = blend(fc_cache[key], c["bias"], c["weight"])
         if mu is None:
@@ -395,13 +408,13 @@ def scan(show_all=False, paper=True):
     if not picks:
         print("No NO picks right now.")
     for r in picks:
-        print(f"BUY NO  {r['city'][:13]:13s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
+        print(f"BUY NO  {r['city'][:17]:17s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
               f"forecast {r['forecast']:5.1f}°{r['unit']}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     if show_all:
         near = sorted((r for r in near_misses if r["dist_f"] >= MIN_DIST_F), key=lambda r: -r["edge"])[:15]
         print("\nClosest rejected (far from forecast but price/edge not good enough):")
         for r in near:
-            print(f"   no   {r['city'][:13]:13s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
+            print(f"   no   {r['city'][:17]:17s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
                   f"P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     if skipped:
         print(f"\nNot calibrated yet (skipped): {', '.join(sorted(skipped))}")

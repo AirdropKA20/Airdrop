@@ -5,13 +5,13 @@
     python live.py           # scan every 30 minutes
 
 Settings and keys go in a file named .env next to this file (see README).
-With LIVE=no (the default) it only prints what it would buy.
+Trades for real by default. Set LIVE=no in .env to only print what it would buy.
 
 Safety limits (all in .env):
     STAKE             $ per trade (default 5)
-    DAILY_MAX         max $ of new buys per day (default 25)
-    MAX_OPEN          max $ in unsettled positions (default 60)
-    MAX_PER_CITY_DAY  max buckets per city per day (default 1; they lose together)
+    DAILY_MAX         max $ of new buys per day (default 100)
+    MAX_OPEN          max $ in unsettled positions (default 250)
+    MAX_PER_CITY_DAY  max buckets per city per day (default 3; they tend to lose together)
 Create a file named STOP in ~/weather_no_data/ to block all new orders.
 
 Orders are fill-or-kill limit orders: they fill completely at the checked
@@ -46,11 +46,11 @@ def load_env():
 
 
 ENV = load_env()
-LIVE = ENV.get("LIVE", "no").lower() == "yes"
+LIVE = ENV.get("LIVE", "yes").lower() != "no"
 STAKE = float(ENV.get("STAKE", 5))
-DAILY_MAX = float(ENV.get("DAILY_MAX", 25))
-MAX_OPEN = float(ENV.get("MAX_OPEN", 60))
-MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 1))
+DAILY_MAX = float(ENV.get("DAILY_MAX", 100))
+MAX_OPEN = float(ENV.get("MAX_OPEN", 250))
+MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 3))
 
 
 def client():
@@ -143,13 +143,11 @@ def trade_once():
         if ask > w.MAX_NO_PRICE or edge < w.MIN_EDGE:
             print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
             continue
-        shares = math.floor(STAKE / price)
-        if shares < float(p.get("min_size") or 5):
-            print(f"skip {tag}: stake too small for the {p.get('min_size')}-share minimum at {price:.2f}")
-            continue
         available = sum(s for a, s in asks if a <= price + 1e-9)
-        if available < shares:
-            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f}")
+        shares = min(math.floor(STAKE / price), math.floor(available))  # buy what is offered
+        if shares < float(p.get("min_size") or 5):
+            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f} "
+                  f"(minimum {p.get('min_size') or 5}, stake ${STAKE:.0f})")
             continue
         cost = round(shares * price, 2)
         line = f"BUY NO {tag} {shares} sh @ {price:.2f} = ${cost:.2f} (model P(no) {p['p_no']:.0%}, edge {edge:+.1%})"
