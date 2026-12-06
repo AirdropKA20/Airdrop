@@ -18,6 +18,10 @@ A multi-strategy trading bot that identifies pricing inefficiencies in predictio
 >
 > Settlement stations change: confirm each contract's rules before trading. Run the tests with `python -m pytest tests`.
 
+## Polymarket weather bot ($5 NO-fade strategy)
+
+Backtested on 3,064 settled Polymarket daily-high events with NBM forecasts and ~3 crore Monte Carlo paths. Setup, results, caveats and commands are in [scripts/pm_weather/README.md](scripts/pm_weather/README.md).
+
 ## Overview
 
 ### Strategy 1: BTC 5-Minute Up/Down

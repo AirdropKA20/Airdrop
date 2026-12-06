@@ -1,0 +1,19 @@
+{
+  "_comment": "Chosen by scripts/pm_weather backtest (Feb-Dec 2026, 3,064 settled events, 11 US cities). See scripts/pm_weather/README.md",
+  "side": "no",
+  "min_edge": 0.30,
+  "lead": "24h+",
+  "max_xnd": 99,
+  "momentum": "any",
+  "top_only": false,
+  "revision": "any",
+  "tp": 2.0,
+  "sl": null,
+  "sigma_a": 0.6,
+  "sigma_b": 1.2,
+  "use_bias": true,
+  "bias_window": 30,
+  "min_moves_6h": 3,
+  "max_spread": 0.03,
+  "max_open": 20
+}
