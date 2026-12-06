@@ -393,6 +393,86 @@ def probe_types(current):
         print(f"  Type {current} works.")
 
 
+RPCS = ("https://polygon-bor-rpc.publicnode.com", "https://polygon-rpc.com", "https://1rpc.io/matic")
+SAFE_FACTORY = "0xaacFeEa03eb1561C4e67d661e40682Bd20E3541b"
+SAFE_INIT_HASH = "2bce2127ff07fb632d16c8347c4ebf501f4841168bed00d9e6ef715ddb6fcecf"
+PROXY_FACTORY = "0xaB45c5A4B0c941a2F231C04C3f49182e1A254052"
+PROXY_INIT_HASH = "d21df8dc65880a8606f09fe0ce3df9b8869287ab0b058be05aa9e8af6330a00b"
+
+
+def rpc(method, params):
+    import urllib.request
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    for url in RPCS:
+        try:
+            req = urllib.request.Request(url, body, {"Content-Type": "application/json",
+                                                     "User-Agent": "weather-bot"})
+            r = json.loads(urllib.request.urlopen(req, timeout=15).read())
+            if "result" in r:
+                return r["result"]
+        except Exception:
+            continue
+    return None
+
+
+def create2(factory, salt, init_hash):
+    from eth_utils import keccak, to_checksum_address
+    raw = keccak(b"\xff" + bytes.fromhex(factory[2:]) + salt + bytes.fromhex(init_hash))
+    return to_checksum_address(raw[12:])
+
+
+def diag():
+    from eth_utils import keccak, to_checksum_address
+    from eth_account import Account
+    c = client(2)
+    signer = to_checksum_address(c.get_address())
+    funder = to_checksum_address(ENV.get("POLY_FUNDER"))
+    sb = bytes.fromhex(signer[2:])
+    safe = create2(SAFE_FACTORY, keccak(b"\x00" * 12 + sb), SAFE_INIT_HASH)
+    proxy = create2(PROXY_FACTORY, keccak(sb), PROXY_INIT_HASH)
+    print(f"signer (your key):        {signer}")
+    print(f"POLY_FUNDER:              {funder}")
+    print(f"Safe made for this key:   {safe}  {'= FUNDER' if safe == funder else ''}")
+    print(f"Proxy made for this key:  {proxy}  {'= FUNDER' if proxy == funder else ''}")
+    code = rpc("eth_getCode", [funder, "latest"])
+    print(f"FUNDER contract code:     {'(could not reach Polygon)' if code is None else len(code) // 2 - 1} bytes")
+    owners = rpc("eth_call", [{"to": funder, "data": "0xa0e67e2b"}, "latest"])  # getOwners()
+    if owners and len(owners) > 130:
+        b = bytes.fromhex(owners[2:])
+        n = int.from_bytes(b[32:64], "big")
+        lst = [to_checksum_address(b[64 + 32 * i + 12: 96 + 32 * i]) for i in range(n)]
+        print(f"Safe owners:              {', '.join(lst)}  "
+              f"{'(your key IS an owner)' if signer in lst else '<- your key is NOT an owner'}")
+    else:
+        print(f"Safe owners:              not a Safe or no answer ({str(owners)[:40]})")
+    t = w.get_json(f"{HOST}/time")
+    print(f"Clock: phone {int(time.time())}, Polymarket {t}")
+    # sign a test order and verify it independently
+    ev = w.fetch_events(closed=False)
+    m = ev[0]["markets"][0]
+    order = c.create_order(OrderArgs(token_id=w.no_token(m), price=0.5, size=5, side="BUY"),
+                           PartialCreateOrderOptions(neg_risk=bool(m.get("negRisk"))))
+    from py_clob_client_v2.order_utils import exchange_order_builder_v2 as xb
+    from eth_abi import encode as abi_encode
+    cfg = clob.config.get_contract_config(137) if hasattr(clob, "config") else None
+    import py_clob_client_v2.config as pcfg
+    cfg = pcfg.get_contract_config(137)
+    ex = cfg.neg_risk_exchange_v2 if m.get("negRisk") else cfg.exchange_v2
+    dom = keccak(abi_encode(["bytes32", "bytes32", "bytes32", "uint256", "address"],
+                            [xb.DOMAIN_TYPE_HASH, keccak(text="Polymarket CTF Exchange"), keccak(text="2"), 137, ex]))
+    o = order
+    st = keccak(abi_encode(
+        ["bytes32", "uint256", "address", "address", "uint256", "uint256", "uint256", "uint8", "uint8",
+         "uint256", "bytes32", "bytes32"],
+        [xb.ORDER_TYPE_HASH, int(o.salt), o.maker, o.signer, int(o.tokenId), int(o.makerAmount),
+         int(o.takerAmount), int(o.side), int(o.signatureType), int(o.timestamp),
+         bytes.fromhex(o.metadata[2:].zfill(64)), bytes.fromhex(o.builder[2:].zfill(64))]))
+    digest = keccak(b"\x19\x01" + dom + st)
+    rec = Account._recover_hash(digest, signature=bytes.fromhex(o.signature[2:]))
+    print(f"Test signature recovers to {rec}  {'(OK)' if rec == signer else '<- WRONG: signing bug on this phone'}")
+    print(f"Python {sys.version.split()[0]}")
+
+
 def check():
     c = client()
     check_addresses(c)
@@ -409,6 +489,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
     if cmd == "check":
         check()
+    elif cmd == "diag":
+        diag()
     elif cmd == "once":
         trade_once()
     else:
