@@ -162,10 +162,15 @@ def trade_once():
         if spent_today + stake > DAILY_MAX or open_cost + stake > MAX_OPEN:
             print("Daily or open-position limit reached.")
             return
+        min_sh = float(p.get("min_size") or 5)
+        if math.floor(stake / price) < min_sh:
+            print(f"skip {tag}: bet size ${stake:.2f} is below the {min_sh:.0f}-share minimum "
+                  f"(${min_sh * price:.2f}). Balance too small for MAX_RISK_PCT={MAX_RISK_PCT:g}: "
+                  f"deposit more or raise MAX_RISK_PCT in .env")
+            continue
         shares = min(math.floor(stake / price), math.floor(available))  # buy what is offered
-        if shares < float(p.get("min_size") or 5):
-            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f} "
-                  f"(minimum {p.get('min_size') or 5}, stake ${stake:.2f})")
+        if shares < min_sh:
+            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f} (minimum {min_sh:.0f})")
             continue
         cost = round(shares * price, 2)
         line = f"BUY NO {tag} {shares} sh @ {price:.2f} = ${cost:.2f} (model P(no) {p['p_no']:.0%}, edge {edge:+.1%})"
