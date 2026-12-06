@@ -1,4 +1,4 @@
-# Weather NO bot (Polymarket, paper only)
+# Weather NO bot (Polymarket)
 
 One file, `weather_no.py`. It needs only Python: no pip packages and no keys.
 It **never places orders**: it prints picks and keeps a paper log.

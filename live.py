@@ -203,7 +203,7 @@ def trade_once():
         try:
             order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side="BUY"),
                                    PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
-            resp = c.post_order(order, OrderType.FOK)
+            resp = c.post_order(fix_signature(order), OrderType.FOK)
         except Exception as e:
             row.update(status="error", error=str(e)[:300])
             record(row)
@@ -247,9 +247,44 @@ def check_addresses(c):
                   "  <- put THIS in POLY_FUNDER"))
 
 
+def fix_signature(order):
+    """Old 'hexbytes' packages make the library write '0x0x...' signatures,
+    which Polymarket rejects as invalid. Repair that."""
+    sig = getattr(order, "signature", None)
+    if isinstance(sig, str) and sig.startswith("0x0x"):
+        order.signature = sig[2:]
+    return order
+
+
+def check_signing(c):
+    import importlib.metadata as md
+    vers = {}
+    for pkg in ("py-clob-client-v2", "eth-account", "hexbytes", "eth-abi", "py-order-utils"):
+        try:
+            vers[pkg] = md.version(pkg)
+        except Exception:
+            vers[pkg] = "missing"
+    print("Packages:", ", ".join(f"{k} {v}" for k, v in vers.items()))
+    try:
+        ev = w.fetch_events(closed=False)
+        m = ev[0]["markets"][len(ev[0]["markets"]) // 2]
+        order = c.create_order(OrderArgs(token_id=w.no_token(m), price=0.5, size=5, side="BUY"),
+                               PartialCreateOrderOptions(neg_risk=bool(m.get("negRisk"))))
+        raw = getattr(order, "signature", "")
+        fixed = fix_signature(order).signature
+        ok = isinstance(fixed, str) and fixed.startswith("0x") and len(fixed) == 132
+        print(f"Test order (not sent): signature {'OK' if ok else 'BAD'} "
+              f"(starts {raw[:4]!r}, length {len(raw)}{', repaired' if raw != fixed else ''}); "
+              f"signer {short(getattr(order, 'signer', ''))}, maker {short(getattr(order, 'maker', ''))}, "
+              f"type {getattr(order, 'signatureType', '?')}")
+    except Exception as e:
+        print("Test order failed:", e)
+
+
 def check():
     c = client()
     check_addresses(c)
+    check_signing(c)
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
     if SHARES:
         print(f"Fixed size: {SHARES:g} shares per bet")
