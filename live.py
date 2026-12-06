@@ -8,7 +8,10 @@ Settings and keys go in a file named .env next to this file (see README).
 Trades for real by default. Set LIVE=no in .env to only print what it would buy.
 
 Safety limits (all in .env):
-    STAKE             $ per trade (default 5)
+    STAKE             smallest $ per trade (default 5)
+    STAKE_MAX         biggest $ per trade (default 15)
+    KELLY             share of the Kelly bet to use (default 0.25): bigger edge -> bigger bet
+    MAX_RISK_PCT      never risk more than this % of your balance on one trade (default 3)
     DAILY_MAX         max $ of new buys per day (default 100)
     MAX_OPEN          max $ in unsettled positions (default 250)
     MAX_PER_CITY_DAY  max buckets per city per day (default 3; they tend to lose together)
@@ -48,6 +51,17 @@ def load_env():
 ENV = load_env()
 LIVE = ENV.get("LIVE", "yes").lower() != "no"
 STAKE = float(ENV.get("STAKE", 5))
+STAKE_MAX = float(ENV.get("STAKE_MAX", 15))
+KELLY = float(ENV.get("KELLY", 0.25))
+MAX_RISK_PCT = float(ENV.get("MAX_RISK_PCT", 3))
+
+
+def stake_for(p_no, price, balance):
+    """Fractional Kelly for buying NO at `price` with model probability
+    p_no, between STAKE and STAKE_MAX, and at most MAX_RISK_PCT of balance."""
+    k = max(0.0, (p_no - price) / (1 - price)) if price < 1 else 0.0
+    stake = min(max(balance * KELLY * k, STAKE), STAKE_MAX, balance * MAX_RISK_PCT / 100)
+    return stake
 DAILY_MAX = float(ENV.get("DAILY_MAX", 100))
 MAX_OPEN = float(ENV.get("MAX_OPEN", 250))
 MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 3))
@@ -144,10 +158,14 @@ def trade_once():
             print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
             continue
         available = sum(s for a, s in asks if a <= price + 1e-9)
-        shares = min(math.floor(STAKE / price), math.floor(available))  # buy what is offered
+        stake = stake_for(p["p_no"], price, bal)
+        if spent_today + stake > DAILY_MAX or open_cost + stake > MAX_OPEN:
+            print("Daily or open-position limit reached.")
+            return
+        shares = min(math.floor(stake / price), math.floor(available))  # buy what is offered
         if shares < float(p.get("min_size") or 5):
             print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f} "
-                  f"(minimum {p.get('min_size') or 5}, stake ${STAKE:.0f})")
+                  f"(minimum {p.get('min_size') or 5}, stake ${stake:.2f})")
             continue
         cost = round(shares * price, 2)
         line = f"BUY NO {tag} {shares} sh @ {price:.2f} = ${cost:.2f} (model P(no) {p['p_no']:.0%}, edge {edge:+.1%})"
@@ -187,7 +205,7 @@ def trade_once():
 def check():
     c = client()
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
-    print(f"LIVE={'yes' if LIVE else 'no'}  STAKE=${STAKE:.0f}  DAILY_MAX=${DAILY_MAX:.0f}  "
+    print(f"LIVE={'yes' if LIVE else 'no'}  STAKE=${STAKE:.0f}-{STAKE_MAX:.0f} (Kelly x{KELLY}, max {MAX_RISK_PCT}% of balance)  DAILY_MAX=${DAILY_MAX:.0f}  "
           f"MAX_OPEN=${MAX_OPEN:.0f}  MAX_PER_CITY_DAY={MAX_PER_CITY_DAY}")
 
 

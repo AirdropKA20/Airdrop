@@ -177,7 +177,7 @@ def simulate(data, entry, noise_f, rules, seed=1, spread=0.03):
             for edge, no_px, m in sorted(cands, key=lambda x: -x[0])[: rules["per_city"]]:
                 won = not m["yes_won"]
                 fee = w.fee_per_share(no_px, m.get("fee"))
-                trades.append((d, (1 - no_px - fee) if won else (-no_px - fee), no_px + fee, won))
+                trades.append((d, (1 - no_px - fee) if won else (-no_px - fee), no_px + fee, won, edge))
                 taken += 1
     return trades
 
