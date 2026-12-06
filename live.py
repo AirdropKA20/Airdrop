@@ -82,6 +82,25 @@ except ImportError:
 HOST = "https://clob.polymarket.com"
 
 
+_V2_RESERVED_BITS = ((1 << 64) - 1) << 40
+
+
+def is_v2_position(token):
+    """Newer Polymarket markets (e.g. the weather markets) use "protocol v2"
+    position IDs. Their orders must be signed for exchange V3, which
+    py-clob-client-v2 only does when the ID is passed as position_id."""
+    try:
+        return (int(str(token)) & _V2_RESERVED_BITS) == 0
+    except ValueError:
+        return False
+
+
+def buy_args(token, price, size):
+    if is_v2_position(token):
+        return OrderArgs(position_id=str(token), price=price, size=size, side="BUY")
+    return OrderArgs(token_id=str(token), price=price, size=size, side="BUY")
+
+
 SIG_NAMES = {0: "plain wallet", 1: "email/Magic proxy", 2: "Gnosis Safe", 3: "deposit wallet (POLY_1271)"}
 
 
@@ -122,7 +141,7 @@ def save_sig_type(st):
 
 
 def send(c, p, price, shares):
-    order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side="BUY"),
+    order = c.create_order(buy_args(p["no_token"], price, shares),
                            PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
     return c.post_order(fix_signature(order), OrderType.FOK)
 
@@ -332,7 +351,7 @@ def check_signing(c):
     try:
         ev = w.fetch_events(closed=False)
         m = ev[0]["markets"][len(ev[0]["markets"]) // 2]
-        order = c.create_order(OrderArgs(token_id=w.no_token(m), price=0.5, size=5, side="BUY"),
+        order = c.create_order(buy_args(w.no_token(m), 0.5, 5),
                                PartialCreateOrderOptions(neg_risk=bool(m.get("negRisk"))))
         raw = getattr(order, "signature", "")
         fixed = fix_signature(order).signature
@@ -450,16 +469,19 @@ def diag():
     # sign a test order and verify it independently
     ev = w.fetch_events(closed=False)
     m = ev[0]["markets"][0]
-    order = c.create_order(OrderArgs(token_id=w.no_token(m), price=0.5, size=5, side="BUY"),
+    order = c.create_order(buy_args(w.no_token(m), 0.5, 5),
                            PartialCreateOrderOptions(neg_risk=bool(m.get("negRisk"))))
     from py_clob_client_v2.order_utils import exchange_order_builder_v2 as xb
     from eth_abi import encode as abi_encode
     cfg = clob.config.get_contract_config(137) if hasattr(clob, "config") else None
     import py_clob_client_v2.config as pcfg
     cfg = pcfg.get_contract_config(137)
-    ex = cfg.neg_risk_exchange_v2 if m.get("negRisk") else cfg.exchange_v2
+    v3 = is_v2_position(w.no_token(m))
+    ex = cfg.exchange_v3 if v3 else cfg.neg_risk_exchange_v2 if m.get("negRisk") else cfg.exchange_v2
+    print(f"Market uses exchange {'V3' if v3 else 'V2'} ({ex})")
     dom = keccak(abi_encode(["bytes32", "bytes32", "bytes32", "uint256", "address"],
-                            [xb.DOMAIN_TYPE_HASH, keccak(text="Polymarket CTF Exchange"), keccak(text="2"), 137, ex]))
+                            [xb.DOMAIN_TYPE_HASH, keccak(text="Polymarket CTF Exchange"),
+                             keccak(text="3" if v3 else "2"), 137, ex]))
     o = order
     st = keccak(abi_encode(
         ["bytes32", "uint256", "address", "address", "uint256", "uint256", "uint256", "uint8", "uint8",
