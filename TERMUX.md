@@ -68,7 +68,10 @@ Every `scripts.signals` run appends what the model said and the real prices to
 ```bash
 python -m scripts.paper_report               # trades = first actionable signal per market, $10 each
 python -m scripts.paper_report --min-edge 0.12
+python -m scripts.paper_report --platform polymarket   # Polymarket only
 ```
+
+Polymarket only: `python -m scripts.signals --platform polymarket`.
 
 It reports the win %, P&L and the model's real forecast error (MAE). Unlike the
 backtest, nothing here can see the future. Run the scanner a few times a day
