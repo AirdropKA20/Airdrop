@@ -54,6 +54,7 @@ STAKE = float(ENV.get("STAKE", 5))
 STAKE_MAX = float(ENV.get("STAKE_MAX", 15))
 KELLY = float(ENV.get("KELLY", 0.25))
 MAX_RISK_PCT = float(ENV.get("MAX_RISK_PCT", 3))
+SHARES = float(ENV.get("SHARES", 0))  # >0: buy exactly this many shares per bet (ignores STAKE/KELLY/MAX_RISK_PCT)
 
 
 def stake_for(p_no, price, balance):
@@ -145,7 +146,7 @@ def trade_once():
         if spent_today + STAKE > DAILY_MAX or open_cost + STAKE > MAX_OPEN:
             print("Daily or open-position limit reached.")
             return
-        if bal < STAKE:
+        if bal < (SHARES * w.MAX_NO_PRICE if SHARES else STAKE):
             print(f"Balance ${bal:.2f} below stake.")
             return
         (ask, ask_size), asks = best_ask(c, p["no_token"])
@@ -158,17 +159,20 @@ def trade_once():
             print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
             continue
         available = sum(s for a, s in asks if a <= price + 1e-9)
-        stake = stake_for(p["p_no"], price, bal)
+        stake = SHARES * price if SHARES else stake_for(p["p_no"], price, bal)
         if spent_today + stake > DAILY_MAX or open_cost + stake > MAX_OPEN:
             print("Daily or open-position limit reached.")
             return
         min_sh = float(p.get("min_size") or 5)
-        if math.floor(stake / price) < min_sh:
+        if not SHARES and math.floor(stake / price) < min_sh:
             print(f"skip {tag}: bet size ${stake:.2f} is below the {min_sh:.0f}-share minimum "
                   f"(${min_sh * price:.2f}). Balance too small for MAX_RISK_PCT={MAX_RISK_PCT:g}: "
                   f"deposit more or raise MAX_RISK_PCT in .env")
             continue
-        shares = min(math.floor(stake / price), math.floor(available))  # buy what is offered
+        shares = min(math.floor(stake / price + 1e-9), math.floor(available))  # buy what is offered
+        if SHARES and shares < SHARES:
+            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f}")
+            continue
         if shares < min_sh:
             print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f} (minimum {min_sh:.0f})")
             continue
@@ -210,6 +214,8 @@ def trade_once():
 def check():
     c = client()
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
+    if SHARES:
+        print(f"Fixed size: {SHARES:g} shares per bet")
     print(f"LIVE={'yes' if LIVE else 'no'}  STAKE=${STAKE:.0f}-{STAKE_MAX:.0f} (Kelly x{KELLY}, max {MAX_RISK_PCT}% of balance)  DAILY_MAX=${DAILY_MAX:.0f}  "
           f"MAX_OPEN=${MAX_OPEN:.0f}  MAX_PER_CITY_DAY={MAX_PER_CITY_DAY}")
 
