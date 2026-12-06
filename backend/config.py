@@ -85,6 +85,16 @@ class Settings(BaseSettings):
     # The official high can exceed the highest *reported* reading (it counts
     # temperatures between reports). Scale (F) of that upward uncertainty.
     WEATHER_OBS_UNCERTAINTY_F: float = 0.8
+    # "focused" (backtest winner, strategy C+D): buy YES only on the bucket the
+    # forecast lands in (price <= WEATHER_FOCUSED_MAX_YES), and NO only on
+    # buckets at least WEATHER_FOCUSED_NO_DISTANCE_F away from the forecast.
+    # "all" = trade any bucket with enough edge.
+    WEATHER_STRATEGY: str = "focused"
+    WEATHER_FOCUSED_MAX_YES: float = 0.55
+    WEATHER_FOCUSED_NO_DISTANCE_F: float = 4.0
+    WEATHER_FOCUSED_MAX_NO: float = 0.97      # replaces WEATHER_MAX_ENTRY_PRICE for NO
+    WEATHER_FOCUSED_YES_MIN_EDGE: float = 0.05  # replaces WEATHER_MIN_EDGE_THRESHOLD
+    WEATHER_FOCUSED_NO_MIN_EDGE: float = 0.02
     # Kalshi taker fee ~ rate * P * (1 - P) per $1 contract
     KALSHI_FEE_RATE: float = 0.07
 

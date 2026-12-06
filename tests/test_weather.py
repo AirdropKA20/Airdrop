@@ -256,3 +256,20 @@ def test_observed_uncertainty_spreads_mass_upward_only():
     total = unsure + P(45.0, 1.5, b51, 50.0, 0.8) + P(45.0, 1.5, TempInterval(53, None), 50.0, 0.8)
     assert total == pytest.approx(1.0, abs=1e-9)
     assert P(45.0, 1.5, b47, 50.0, 0.8) == 0.0     # never below what was seen
+
+
+def test_focused_strategy_rules():
+    from backend.core.weather_signals import focused_trade, interval_distance
+    from backend.data.temp_intervals import TempInterval
+    b = TempInterval(70, 71)
+    assert interval_distance(b, 70.6) == 0
+    assert interval_distance(TempInterval(76, 77), 72.0) == 4.5
+    assert interval_distance(TempInterval(80, None), 75.0) == 5.0
+    # YES on the forecast bucket at a modest price with edge
+    assert focused_trade(b, 70.6, 0.10, -0.1, 0.40, 0.62) == ("yes", 0.10, 0.40)
+    # too expensive YES -> no trade
+    assert focused_trade(b, 70.6, 0.10, -0.1, 0.60, 0.42)[1] == 0.0
+    # cheap YES longshot far away is never bought; NO there is allowed
+    assert focused_trade(TempInterval(76, 77), 72.0, 0.05, 0.03, 0.05, 0.96) == ("no", 0.03, 0.96)
+    # NO near the forecast (coin flip zone) is skipped
+    assert focused_trade(TempInterval(72, 73), 70.6, -0.1, 0.10, 0.5, 0.5)[1] == 0.0

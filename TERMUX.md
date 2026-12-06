@@ -113,6 +113,18 @@ WEATHER_MIN_EDGE_THRESHOLD=0.08
 WEATHER_CITIES=nyc,chicago,miami,los_angeles,denver
 WEATHER_MODEL=blend          # or "ensemble" for the GFS-ensemble model
 WEATHER_USE_OBSERVED_FLOOR=true
+WEATHER_STRATEGY=focused     # default; "all" = old rule (any bucket with edge >= 8%)
+```
+
+`focused` (the backtest winner) buys YES only on the bucket the forecast lands
+in, at 55c or less, and NO only on buckets 4F or more away from the forecast.
+It never buys cheap YES longshots or NO near the forecast: those lost money.
+
+## Research: what the top Polymarket weather wallets do
+
+```bash
+python -m scripts.research.wallet_trades collect --days 45   # ~1-2 hours
+python -m scripts.research.wallet_trades analyze
 ```
 
 Kalshi API keys are **not** needed: market data is public.

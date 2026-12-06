@@ -36,7 +36,7 @@ async def main() -> None:
         markets += await fetch_kalshi_weather_markets(cities)
     if args.platform in ("polymarket", "both"):
         markets += await fetch_polymarket_weather_markets(cities)
-    print(f"{len(markets)} markets. Model: {settings.WEATHER_MODEL}. "
+    print(f"{len(markets)} markets. Model: {settings.WEATHER_MODEL}. Strategy: {settings.WEATHER_STRATEGY}. "
           f"Min edge: {settings.WEATHER_MIN_EDGE_THRESHOLD:.0%}\n")
 
     signals = []

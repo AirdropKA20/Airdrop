@@ -44,6 +44,8 @@ class WeatherTradingSignal:
     @property
     def passes_threshold(self) -> bool:
         """Check if signal passes minimum edge threshold."""
+        if settings.WEATHER_STRATEGY == "focused":
+            return self.edge > 0  # focused_trade already applied its own minimums
         return self.edge >= settings.WEATHER_MIN_EDGE_THRESHOLD
 
 
@@ -80,8 +82,11 @@ async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTrad
     else:
         direction, edge, entry_price = "no", no_edge, market.no_price
 
-    # Entry price filter
-    if entry_price > settings.WEATHER_MAX_ENTRY_PRICE:
+    if settings.WEATHER_STRATEGY == "focused":
+        # Strategy C+D picks the side by rule, not by the bigger edge.
+        direction, edge, entry_price = focused_trade(
+            market.interval, mean_val, yes_edge, no_edge, market.yes_price, market.no_price)
+    elif entry_price > settings.WEATHER_MAX_ENTRY_PRICE:
         edge = 0.0  # Zero out but still return for UI visibility
 
     # Confidence = how one-sided the model is
@@ -104,7 +109,8 @@ async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTrad
         suggested_size = 0.0
     suggested_size = min(suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
 
-    filter_status = "ACTIONABLE" if edge >= settings.WEATHER_MIN_EDGE_THRESHOLD else "FILTERED"
+    filter_status = "ACTIONABLE" if (edge > 0 if settings.WEATHER_STRATEGY == "focused"
+                                     else edge >= settings.WEATHER_MIN_EDGE_THRESHOLD) else "FILTERED"
     filter_note = (
         f" [entry {entry_price:.0%} > {settings.WEATHER_MAX_ENTRY_PRICE:.0%}]"
         if entry_price > settings.WEATHER_MAX_ENTRY_PRICE else ""
@@ -133,6 +139,35 @@ async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTrad
         ensemble_std=std_val,
         ensemble_members=n_members,
     )
+
+
+def focused_trade(interval, forecast, yes_edge, no_edge, yes_price, no_price):
+    """Strategy C+D (backtest winner; also how the most profitable Polymarket
+    weather wallets trade): buy YES only on the bucket the forecast lands in,
+    at <= WEATHER_FOCUSED_MAX_YES; buy NO only on buckets at least
+    WEATHER_FOCUSED_NO_DISTANCE_F from the forecast. Cheap YES longshots and
+    coin-flip NO near the forecast lost money and are skipped.
+    Returns (direction, edge, price); edge 0 = no trade."""
+    dist = interval_distance(interval, forecast)
+    if dist == 0:
+        ok = yes_price <= settings.WEATHER_FOCUSED_MAX_YES and yes_edge >= settings.WEATHER_FOCUSED_YES_MIN_EDGE
+        return "yes", (yes_edge if ok else 0.0), yes_price
+    ok = (dist >= settings.WEATHER_FOCUSED_NO_DISTANCE_F and no_price <= settings.WEATHER_FOCUSED_MAX_NO
+          and no_edge >= settings.WEATHER_FOCUSED_NO_MIN_EDGE)
+    return "no", (no_edge if ok else 0.0), no_price
+
+
+def interval_distance(interval, forecast: float) -> float:
+    """0 if the forecast (rounded to a whole degree) is in the bucket; else
+    degrees F from the forecast to the bucket's middle (closed buckets) or
+    its edge (open-ended ones)."""
+    if interval.contains(math.floor(forecast + 0.5)):
+        return 0.0
+    if interval.lo is not None and interval.hi is not None:
+        return abs((interval.lo + interval.hi) / 2 - forecast)
+    if interval.hi is None:
+        return interval.lo - forecast
+    return forecast - interval.hi
 
 
 async def _observed_floor(market: WeatherMarket) -> Optional[float]:
