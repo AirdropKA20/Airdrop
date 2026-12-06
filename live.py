@@ -223,8 +223,33 @@ def trade_once():
             per_city[(p["city"], p["date"])] = per_city.get((p["city"], p["date"]), 0) + 1
 
 
+def short(a):
+    return f"{a[:6]}...{a[-4:]}" if a and len(a) > 12 else str(a)
+
+
+def check_addresses(c):
+    """Is POLY_FUNDER the Polymarket wallet of this key? (public profile lookup)"""
+    signer = c.get_address() if hasattr(c, "get_address") else None
+    funder = ENV.get("POLY_FUNDER", "")
+    print(f"Key's own address (signer): {short(signer)}")
+    print(f"POLY_FUNDER in .env:        {short(funder)}  (type {ENV.get('POLY_SIGNATURE_TYPE', 1)})")
+    prof = w.get_json(f"{w.GAMMA}/public-profile", {"address": funder}) if funder else None
+    if prof and (prof.get("proxyWallet") or "").lower() == funder.lower():
+        print(f"  OK: POLY_FUNDER is the Polymarket wallet of '{prof.get('name') or prof.get('pseudonym')}'")
+    else:
+        print("  PROBLEM: POLY_FUNDER is not a Polymarket wallet address.")
+    if signer:
+        sp = w.get_json(f"{w.GAMMA}/public-profile", {"address": signer})
+        pw = (sp or {}).get("proxyWallet")
+        if pw:
+            same = pw.lower() == funder.lower()
+            print(f"  Polymarket wallet for this key: {pw}" + ("  (matches)" if same else
+                  "  <- put THIS in POLY_FUNDER"))
+
+
 def check():
     c = client()
+    check_addresses(c)
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
     if SHARES:
         print(f"Fixed size: {SHARES:g} shares per bet")
