@@ -68,19 +68,31 @@ MAX_OPEN = float(ENV.get("MAX_OPEN", 250))
 MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 3))
 
 
-def client():
+try:  # Polymarket's current library (CLOB v2); the old one is rejected now
+    import py_clob_client_v2 as clob
+    from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, PartialCreateOrderOptions
+    from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+    CLOB_V2 = True
+except ImportError:
     from py_clob_client.client import ClobClient
+    from py_clob_client.clob_types import (OrderArgs, OrderType, PartialCreateOrderOptions,
+                                           AssetType, BalanceAllowanceParams)
+    CLOB_V2 = False
+
+HOST = "https://clob.polymarket.com"
+
+
+def client():
     key, funder = ENV.get("POLY_PRIVATE_KEY"), ENV.get("POLY_FUNDER")
     if not key or not funder:
         sys.exit("Missing POLY_PRIVATE_KEY or POLY_FUNDER in .env")
-    c = ClobClient("https://clob.polymarket.com", chain_id=137, key=key,
+    c = ClobClient(HOST, chain_id=137, key=key,
                    signature_type=int(ENV.get("POLY_SIGNATURE_TYPE", 1)), funder=funder)
-    c.set_api_creds(c.create_or_derive_api_creds())
+    c.set_api_creds(c.create_or_derive_api_key() if CLOB_V2 else c.create_or_derive_api_creds())
     return c
 
 
 def balance(c):
-    from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
     r = c.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
     return int(r.get("balance", 0)) / 1e6
 
@@ -102,7 +114,9 @@ def record(row):
 
 def best_ask(c, token):
     book = c.get_order_book(token)
-    asks = [(float(a.price), float(a.size)) for a in (book.asks or [])]
+    raw = book.get("asks") if isinstance(book, dict) else book.asks
+    get = (lambda a, k: a[k]) if raw and isinstance(raw[0], dict) else getattr
+    asks = [(float(get(a, "price")), float(get(a, "size"))) for a in (raw or [])]
     return min(asks) if asks else (None, 0.0), asks
 
 
@@ -118,8 +132,7 @@ def trade_once():
         c = client()
         bal = balance(c)
     else:  # dry run without keys: public order book only
-        from py_clob_client.client import ClobClient
-        c, bal = ClobClient("https://clob.polymarket.com"), STAKE * 1000
+        c, bal = ClobClient(HOST, chain_id=137), STAKE * 1000
     rows = ledger()
     done = {r["market_id"] for r in rows if r.get("status") in ("filled", "sent")}
     today = datetime.now(timezone.utc).date().isoformat()
@@ -184,13 +197,11 @@ def trade_once():
             open_cost += cost
             per_city[(p["city"], p["date"])] = per_city.get((p["city"], p["date"]), 0) + 1
             continue
-        from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
-        from py_clob_client.order_builder.constants import BUY
         row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": p["market_id"],
                "city": p["city"], "date": p["date"], "bucket": p["bucket"], "price": price,
                "shares": shares, "cost": cost, "p_no": p["p_no"], "edge": round(edge, 4)}
         try:
-            order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side=BUY),
+            order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side="BUY"),
                                    PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
             resp = c.post_order(order, OrderType.FOK)
         except Exception as e:
@@ -198,6 +209,7 @@ def trade_once():
             record(row)
             print(f"ERROR {line}: {e}")
             continue
+        resp = resp if isinstance(resp, dict) else {"raw": str(resp)}
         ok = bool(resp.get("success")) and resp.get("status") in ("matched", "MATCHED")
         row.update(status="filled" if ok else "rejected", order_id=resp.get("orderID"),
                    response=str(resp)[:300])

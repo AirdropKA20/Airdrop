@@ -55,7 +55,7 @@ Separate file, opt-in. Same picks as above, plus hard limits.
 
 ```
 pkg install -y python build-essential rust binutils
-pip install py-clob-client
+pip install py-clob-client-v2
 cp env.example .env && nano .env && chmod 600 .env
 python live.py check     # tests your keys and shows your USDC balance
 python live.py           # trades for real every 30 minutes (LIVE=yes is the default)
