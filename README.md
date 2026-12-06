@@ -12,15 +12,27 @@ For Polymarket's daily "Highest temperature" (49 cities) and "Lowest temperature
 2. Forecasts that day's high at the station with six weather models, each
    corrected for its own recent bias there. Bias and accuracy are measured on the
    last ~35 days of Polymarket results for the city.
-3. Buys **NO** (on paper) on buckets that are far from the forecast:
-   - at least 4°F (2.2°C) from the forecast
+3. Buys **NO** on buckets that are far from the forecast:
+   - at least 3°F (1.7°C) from the forecast
    - the model gives the bucket 15% chance or less
-   - NO costs 50–97c, with at least 2% edge after fees
-4. Trades tomorrow's markets, and today's daily-high markets only before 10:00 local time.
+   - NO costs 50–97c, with at least 5% edge after fees
+4. Timing (local time at the city): tomorrow's markets until 15:00 the day
+   before; today's daily-low markets until 07:00. Never today's daily highs.
 
-In a one-year backtest this type of trade won 80–92% of the time for a +2% to
-+8% return. Each win is small (you pay 80–95c to win $1), so one loss wipes out
-several wins.
+### Backtest on settled Polymarket markets (`backtest_no.py`)
+
+About 5 weeks, 94 city markets, real recorded prices plus 3–5c for the
+spread, walk-forward calibration, extra forecast error added:
+
+| | trades/day | win rate | return |
+|---|---|---|---|
+| Daily lows | 6–11 | 88–97% | +11% to +26% |
+| Daily highs, entered the day before | 9–18 | 79–90% | +1% to +12% |
+| Daily highs, entered the same day | — | ~78% | about 0% (not traded) |
+
+The first version of this test looked far better (99% wins, +30%) because it
+used fake prices from empty order books; those are now filtered out. Five weeks
+is a short test: treat these as a guide, not a promise.
 
 ## Termux
 

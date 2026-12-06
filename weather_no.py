@@ -36,9 +36,9 @@ from datetime import date, datetime, timedelta, timezone
 STAKE = 10.0                # paper $ per trade
 MAX_NO_PRICE = 0.97         # never pay more than this for NO
 MIN_NO_PRICE = 0.50
-MIN_EDGE = 0.02             # model P(NO) - price - fee
+MIN_EDGE = 0.05             # model P(NO) - price - fee
 MAX_YES_PROB = 0.15         # model must give the bucket <= 15% chance
-MIN_DIST_F = 4.0            # bucket at least 4F (2.2C) from the forecast
+MIN_DIST_F = 3.0            # bucket at least 3F (1.7C) from the forecast
 SIGMA_INFLATE_TOMORROW = 1.5  # archived forecasts are short-range: widen for D+1
 SIGMA_INFLATE_TODAY = 1.2
 # Minimum forecast uncertainty (F). Calibration uses archived short-range
@@ -46,7 +46,11 @@ SIGMA_INFLATE_TODAY = 1.2
 # next-day error was ~2F in testing.
 SIGMA_FLOOR_TOMORROW_F = 2.5
 SIGMA_FLOOR_TODAY_F = 1.8
-TODAY_CUTOFF_HOUR = 10      # trade "today" only before 10:00 local time
+# Timing (local time at the city), chosen by backtest_no.py on settled
+# Polymarket markets: early entries were profitable; same-day daily-high
+# entries were not (the market already knows the morning's temperatures).
+TOMORROW_CUTOFF_HOUR = 15   # tomorrow's markets: trade until 15:00 the day before
+TODAY_LOW_CUTOFF_HOUR = 7   # today's daily-low markets: trade until 07:00
 CALIB_DAYS = 35
 MIN_CALIB_DAYS = 10
 LOOP_MINUTES = 30
@@ -357,13 +361,15 @@ def scan(show_all=False, paper=True):
             continue
         now_local = local_now(c["tz"]) if c.get("tz") else None
         today = now_local.date() if now_local else date.today()
+        if not now_local:
+            continue
         if d == today:
-            if city.endswith("-low"):
-                continue  # the low is usually already past by morning
-            if not now_local or now_local.hour >= TODAY_CUTOFF_HOUR:
+            if not city.endswith("-low") or now_local.hour >= TODAY_LOW_CUTOFF_HOUR:
                 continue
             inflate, floor_f = SIGMA_INFLATE_TODAY, SIGMA_FLOOR_TODAY_F
         elif d == today + timedelta(days=1):
+            if now_local.hour >= TOMORROW_CUTOFF_HOUR:
+                continue
             inflate, floor_f = SIGMA_INFLATE_TOMORROW, SIGMA_FLOOR_TOMORROW_F
         else:
             continue

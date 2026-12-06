@@ -120,7 +120,20 @@ def collect(days, price_days):
     print("saved", CACHE)
 
 
-def simulate(data, entry, noise_f, rules, seed=1):
+def real_price(m, entry):
+    """Recorded price, or None if it looks like an empty order book: the
+    history is a midpoint, and with no real orders it sits frozen all day."""
+    p = m["prices"]
+    v = p.get(entry)
+    if v is None:
+        return None
+    snaps = [p.get(k) for k in ENTRIES if p.get(k) is not None]
+    if len(snaps) >= 3 and len({round(x, 3) for x in snaps[:3]}) == 1 and v > 0.02:
+        return None
+    return v
+
+
+def simulate(data, entry, noise_f, rules, seed=1, spread=0.03):
     """Returns list of (day, pnl, cost, won) per trade."""
     rnd = random.Random(seed)
     trades = []
@@ -129,7 +142,10 @@ def simulate(data, entry, noise_f, rules, seed=1):
         days = sorted(c["days"])
         for d in days:
             rec = c["days"][d]
-            if not any(m["prices"].get(entry) is not None for m in rec["markets"]):
+            if not any(real_price(m, entry) is not None for m in rec["markets"]):
+                continue
+            # an empty market shows many far-away buckets at fake 15-50c midpoints
+            if sum(1 for m in rec["markets"] if 0.15 <= (m["prices"].get(entry) or 0) <= 0.5) >= 3:
                 continue
             dd = date.fromisoformat(d)
             hist = [(c["days"][x]["forecasts"], c["days"][x]["actual"]) for x in days
@@ -148,10 +164,10 @@ def simulate(data, entry, noise_f, rules, seed=1):
             taken = 0
             cands = []
             for m in rec["markets"]:
-                p_mkt = m["prices"].get(entry)
+                p_mkt = real_price(m, entry)
                 if p_mkt is None:
                     continue
-                no_px = round(min(0.999, 1 - p_mkt + 0.01), 3)
+                no_px = round(min(0.999, 1 - p_mkt + spread), 3)
                 p_yes = w.p_bucket(mu, sigma, m["lo"], m["hi"])
                 dist_f = w.distance(mu, m["lo"], m["hi"]) * to_f
                 edge = (1 - p_yes) - no_px - w.fee_per_share(no_px, m.get("fee"))
@@ -180,10 +196,10 @@ def summary(trades):
             f"ROI {100 * pnl / cost:+6.2f}%  [1st half {roi(h1):+6.2f}% | 2nd half {roi(h2):+6.2f}%]")
 
 
-BASE = dict(dist=4.0, max_yes=0.15, edge=0.02, min_px=0.50, max_px=0.97, per_city=3)
+BASE = dict(dist=3.0, max_yes=0.15, edge=0.05, min_px=0.50, max_px=0.97, per_city=3)  # = weather_no.py
 
 
-def run(noises):
+def run(noises, spread=0.03):
     with open(CACHE) as f:
         data = json.load(f)
     n_mk = sum(len(d["markets"]) for c in data.values() for d in c["days"].values())
@@ -191,7 +207,7 @@ def run(noises):
     for noise in noises:
         print(f"===== extra forecast error {noise}F =====")
         for entry in ENTRIES:
-            print(f"{entry:8s} current rules: {summary(simulate(data, entry, noise, BASE))}")
+            print(f"{entry:8s} current rules: {summary(simulate(data, entry, noise, BASE, spread=spread))}")
         entry = "D-1 20h"
         print(f"\n-- rule variations (entry {entry}) --")
         variants = []
@@ -201,7 +217,7 @@ def run(noises):
                     variants.append(dict(BASE, dist=dist, edge=edge, max_px=max_px))
         for v in variants:
             print(f"dist>={v['dist']:.0f}F edge>={v['edge']:.2f} NO<={v['max_px']:.2f}: "
-                  f"{summary(simulate(data, entry, noise, v))}")
+                  f"{summary(simulate(data, entry, noise, v, spread=spread))}")
         print()
 
 
@@ -211,8 +227,9 @@ if __name__ == "__main__":
     ap.add_argument("--days", type=int, default=45)
     ap.add_argument("--price-days", type=int, default=32)
     ap.add_argument("--noise", default="0,1.5,2.5")
+    ap.add_argument("--spread", type=float, default=0.03, help="extra cost vs the recorded midpoint")
     a = ap.parse_args()
     if a.cmd == "collect":
         collect(a.days, a.price_days)
     else:
-        run([float(x) for x in a.noise.split(",")])
+        run([float(x) for x in a.noise.split(",")], a.spread)
