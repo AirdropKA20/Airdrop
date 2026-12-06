@@ -1,0 +1,209 @@
+"""LIVE trading for the weather NO strategy in weather_no.py. REAL MONEY.
+
+    python live.py check     # test your keys and show your balance (no trading)
+    python live.py once      # one scan; orders only if LIVE=yes in .env
+    python live.py           # scan every 30 minutes
+
+Settings and keys go in a file named .env next to this file (see README).
+With LIVE=no (the default) it only prints what it would buy.
+
+Safety limits (all in .env):
+    STAKE             $ per trade (default 5)
+    DAILY_MAX         max $ of new buys per day (default 25)
+    MAX_OPEN          max $ in unsettled positions (default 60)
+    MAX_PER_CITY_DAY  max buckets per city per day (default 1; they lose together)
+Create a file named STOP in ~/weather_no_data/ to block all new orders.
+
+Orders are fill-or-kill limit orders: they fill completely at the checked
+price or not at all. Nothing is left resting on the book.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+import weather_no as w
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LEDGER = os.path.join(w.HOME, "live_orders.jsonl")
+STOP = os.path.join(w.HOME, "STOP")
+
+
+def load_env():
+    env = {}
+    path = os.path.join(HERE, ".env")
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.split("#")[0].strip().strip('"').strip("'")
+    return env
+
+
+ENV = load_env()
+LIVE = ENV.get("LIVE", "no").lower() == "yes"
+STAKE = float(ENV.get("STAKE", 5))
+DAILY_MAX = float(ENV.get("DAILY_MAX", 25))
+MAX_OPEN = float(ENV.get("MAX_OPEN", 60))
+MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 1))
+
+
+def client():
+    from py_clob_client.client import ClobClient
+    key, funder = ENV.get("POLY_PRIVATE_KEY"), ENV.get("POLY_FUNDER")
+    if not key or not funder:
+        sys.exit("Missing POLY_PRIVATE_KEY or POLY_FUNDER in .env")
+    c = ClobClient("https://clob.polymarket.com", chain_id=137, key=key,
+                   signature_type=int(ENV.get("POLY_SIGNATURE_TYPE", 1)), funder=funder)
+    c.set_api_creds(c.create_or_derive_api_creds())
+    return c
+
+
+def balance(c):
+    from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+    r = c.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
+    return int(r.get("balance", 0)) / 1e6
+
+
+def ledger():
+    rows = []
+    if os.path.exists(LEDGER):
+        for line in open(LEDGER):
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def record(row):
+    os.makedirs(w.HOME, exist_ok=True)
+    with open(LEDGER, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def best_ask(c, token):
+    book = c.get_order_book(token)
+    asks = [(float(a.price), float(a.size)) for a in (book.asks or [])]
+    return min(asks) if asks else (None, 0.0), asks
+
+
+def trade_once():
+    if LIVE:
+        print("*** LIVE MODE: real orders ***")
+    else:
+        print("Dry run (LIVE=no in .env): showing what it would buy.")
+    picks = w.scan(paper=False)
+    if not picks:
+        return
+    if LIVE or ENV.get("POLY_PRIVATE_KEY"):
+        c = client()
+        bal = balance(c)
+    else:  # dry run without keys: public order book only
+        from py_clob_client.client import ClobClient
+        c, bal = ClobClient("https://clob.polymarket.com"), STAKE * 1000
+    rows = ledger()
+    done = {r["market_id"] for r in rows if r.get("status") in ("filled", "sent")}
+    today = datetime.now(timezone.utc).date().isoformat()
+    filled = [r for r in rows if r.get("status") == "filled"]
+    spent_today = sum(r["cost"] for r in filled if r["ts"][:10] == today)
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    open_cost = sum(r["cost"] for r in filled if r["date"] >= cutoff)
+    per_city = {}
+    for r in filled:
+        per_city[(r["city"], r["date"])] = per_city.get((r["city"], r["date"]), 0) + 1
+    print(f"\nBalance {'n/a (no keys)' if bal == STAKE * 1000 else f'${bal:.2f}'} | spent today ${spent_today:.2f}/{DAILY_MAX:.0f} | "
+          f"open ${open_cost:.2f}/{MAX_OPEN:.0f}")
+
+    for p in picks:
+        tag = f"{p['city']} {p['date']} {p['bucket']}"
+        if os.path.exists(STOP):
+            print("STOP file found: no new orders.")
+            return
+        if p["market_id"] in done or not p.get("no_token"):
+            continue
+        if per_city.get((p["city"], p["date"]), 0) >= MAX_PER_CITY_DAY:
+            print(f"skip {tag}: already have {MAX_PER_CITY_DAY} for this city/day")
+            continue
+        if spent_today + STAKE > DAILY_MAX or open_cost + STAKE > MAX_OPEN:
+            print("Daily or open-position limit reached.")
+            return
+        if bal < STAKE:
+            print(f"Balance ${bal:.2f} below stake.")
+            return
+        (ask, ask_size), asks = best_ask(c, p["no_token"])
+        if ask is None:
+            print(f"skip {tag}: no sellers")
+            continue
+        price = min(math.ceil(ask * 100 - 1e-9) / 100, w.MAX_NO_PRICE)
+        edge = p["p_no"] - price - w.fee_per_share(price, p.get("fee"))
+        if ask > w.MAX_NO_PRICE or edge < w.MIN_EDGE:
+            print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
+            continue
+        shares = math.floor(STAKE / price)
+        if shares < float(p.get("min_size") or 5):
+            print(f"skip {tag}: stake too small for the {p.get('min_size')}-share minimum at {price:.2f}")
+            continue
+        available = sum(s for a, s in asks if a <= price + 1e-9)
+        if available < shares:
+            print(f"skip {tag}: only {available:.0f} shares offered at <= {price:.2f}")
+            continue
+        cost = round(shares * price, 2)
+        line = f"BUY NO {tag} {shares} sh @ {price:.2f} = ${cost:.2f} (model P(no) {p['p_no']:.0%}, edge {edge:+.1%})"
+        if not LIVE:
+            print("[dry run] " + line)
+            spent_today += cost
+            open_cost += cost
+            per_city[(p["city"], p["date"])] = per_city.get((p["city"], p["date"]), 0) + 1
+            continue
+        from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+        from py_clob_client.order_builder.constants import BUY
+        row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": p["market_id"],
+               "city": p["city"], "date": p["date"], "bucket": p["bucket"], "price": price,
+               "shares": shares, "cost": cost, "p_no": p["p_no"], "edge": round(edge, 4)}
+        try:
+            order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side=BUY),
+                                   PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
+            resp = c.post_order(order, OrderType.FOK)
+        except Exception as e:
+            row.update(status="error", error=str(e)[:300])
+            record(row)
+            print(f"ERROR {line}: {e}")
+            continue
+        ok = bool(resp.get("success")) and resp.get("status") in ("matched", "MATCHED")
+        row.update(status="filled" if ok else "rejected", order_id=resp.get("orderID"),
+                   response=str(resp)[:300])
+        record(row)
+        print(("FILLED " if ok else "NOT FILLED ") + line + ("" if ok else f" -> {resp}"))
+        if ok:
+            done.add(p["market_id"])
+            spent_today += cost
+            open_cost += cost
+            bal -= cost
+            per_city[(p["city"], p["date"])] = per_city.get((p["city"], p["date"]), 0) + 1
+
+
+def check():
+    c = client()
+    print(f"Keys OK. USDC balance: ${balance(c):.2f}")
+    print(f"LIVE={'yes' if LIVE else 'no'}  STAKE=${STAKE:.0f}  DAILY_MAX=${DAILY_MAX:.0f}  "
+          f"MAX_OPEN=${MAX_OPEN:.0f}  MAX_PER_CITY_DAY={MAX_PER_CITY_DAY}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
+    if cmd == "check":
+        check()
+    elif cmd == "once":
+        trade_once()
+    else:
+        while True:
+            print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
+            try:
+                trade_once()
+            except Exception as e:
+                print("run failed:", e)
+            time.sleep(w.LOOP_MINUTES * 60)

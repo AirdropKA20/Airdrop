@@ -1,6 +1,6 @@
 """Weather NO bot for Polymarket daily "Highest temperature in <city>" markets.
-PAPER ONLY: it prints and logs trades, it never places orders. No keys needed.
-Needs only Python (no pip packages).
+This file is PAPER ONLY: it prints and logs trades, never places orders, and
+needs no keys and no pip packages. Real trading is in live.py (opt-in).
 
     python weather_no.py            # scan once, print NO picks, log paper trades
     python weather_no.py loop       # scan every 30 minutes
@@ -324,7 +324,16 @@ def local_now(tz_name):
         return None
 
 
-def scan(show_all=False):
+def no_token(market):
+    try:
+        toks = json.loads(market.get("clobTokenIds") or "[]")
+        outs = json.loads(market.get("outcomes") or '["Yes", "No"]')
+        return toks[outs.index("No")]
+    except (ValueError, IndexError):
+        return None
+
+
+def scan(show_all=False, paper=True):
     cal = load_calibration()
     events = fetch_events(closed=False)
     picks, near_misses, skipped = [], [], set()
@@ -372,19 +381,22 @@ def scan(show_all=False):
             row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
                    "city": city, "date": d.isoformat(), "bucket": label, "unit": unit,
                    "forecast": round(mu, 1), "sigma": round(sigma, 2), "p_yes": round(p_yes, 4),
-                   "no_price": no_price, "edge": round(edge, 4), "dist_f": round(dist_f, 1)}
+                   "no_price": no_price, "edge": round(edge, 4), "dist_f": round(dist_f, 1),
+                   "p_no": round(1 - p_yes, 4), "no_token": no_token(m), "neg_risk": bool(m.get("negRisk")),
+                   "tick": m.get("orderPriceMinTickSize"), "min_size": m.get("orderMinSize"),
+                   "fee": m.get("feeSchedule")}
             ok = (dist_f >= MIN_DIST_F and p_yes <= MAX_YES_PROB and edge >= MIN_EDGE
                   and MIN_NO_PRICE <= no_price <= MAX_NO_PRICE)
             (picks if ok else near_misses).append(row)
     picks.sort(key=lambda r: r["edge"], reverse=True)
-    log(picks)
-    print(f"\n{len(events)} open events, {len(cal)} calibrated cities. Paper only: nothing is traded.\n")
+    if paper:
+        log(picks)
+    print(f"\n{len(events)} open events, {len(cal)} calibrated cities.\n")
     if not picks:
         print("No NO picks right now.")
     for r in picks:
         print(f"BUY NO  {r['city'][:13]:13s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
-              f"forecast {r['forecast']:5.1f}°{r['unit']}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}  "
-              f"${STAKE:.0f}")
+              f"forecast {r['forecast']:5.1f}°{r['unit']}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     if show_all:
         near = sorted((r for r in near_misses if r["dist_f"] >= MIN_DIST_F), key=lambda r: -r["edge"])[:15]
         print("\nClosest rejected (far from forecast but price/edge not good enough):")
@@ -393,6 +405,7 @@ def scan(show_all=False):
                   f"P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     if skipped:
         print(f"\nNot calibrated yet (skipped): {', '.join(sorted(skipped))}")
+    return picks
 
 
 def log(rows):

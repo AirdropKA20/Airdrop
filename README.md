@@ -35,3 +35,25 @@ The first run of each day calibrates all cities (a few minutes). Data is kept in
 `~/weather_no_data/`. The settings are at the top of `weather_no.py`.
 
 Judge it only after 100+ settled paper trades.
+
+## Live trading (real money): `live.py`
+
+Separate file, opt-in. Same picks as above, plus hard limits.
+
+```
+pkg install -y python build-essential rust binutils
+pip install py-clob-client
+cp env.example .env && nano .env && chmod 600 .env
+python live.py once      # dry run (LIVE=no): shows the orders it would send
+python live.py check     # tests your keys and shows your USDC balance
+# when happy: set LIVE=yes in .env
+python live.py           # trades every 30 minutes
+```
+
+- Orders are fill-or-kill limit orders at the live ask, re-checked against
+  the model just before sending. Nothing is left resting on the book.
+- One order per bucket, ever. Limits: `STAKE`, `DAILY_MAX`, `MAX_OPEN`,
+  `MAX_PER_CITY_DAY` in `.env`.
+- Emergency stop: `touch ~/weather_no_data/STOP` (remove the file to resume).
+- Every order and the exchange's reply are logged in `~/weather_no_data/live_orders.jsonl`.
+- Winnings must be claimed on polymarket.com ("Claim"); the bot does not redeem.
