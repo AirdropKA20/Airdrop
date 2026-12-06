@@ -1,0 +1,4 @@
+# Polymarket weather bot (scripts/pm_weather/bot.py). The bot itself only needs the
+# standard library; py-clob-client signs and sends real orders in --live mode.
+py-clob-client>=0.34
+tzdata>=2024.1

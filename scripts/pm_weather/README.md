@@ -42,6 +42,8 @@ Simulation count: 21,600 grid setups (side × edge × lead × NBM spread × mome
 
 ## Run it
 
+**Deploying for real money: follow [DEPLOY.md](DEPLOY.md).**
+
 ```bash
 pip install numpy pandas scipy             # backtest
 pip install py-clob-client                 # only for --live

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 import urllib.request
@@ -32,6 +33,7 @@ from .model import bias_from_residuals, bucket_prob, sigma_for
 SETUP_FILE = Path(__file__).with_name("best_setup.json")
 STATE = DATA / "bot_state.json"
 LOG = DATA / "bot_log.jsonl"
+STOP_FILE = DATA / "STOP"  # create this file to stop new entries (kill switch)
 LEADS = {"0-12h": (0, 12), "12-24h": (12, 24), "24-48h": (24, 48), "0-24h": (0, 24),
          "12h+": (12, 99), "24h+": (24, 99), "any": (0, 99)}
 
@@ -141,23 +143,95 @@ def price_ago(token: str, hours: float):
 
 
 # ------------------------------------------------------------------ trading
+def _env_file():
+    """Load KEY=VALUE lines from .env (repo root) without overriding the real environment."""
+    f = Path(__file__).resolve().parents[2] / ".env"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def geoblock() -> dict:
+    """Polymarket's own check of whether this machine's IP may trade."""
+    return get_json("https://polymarket.com/api/geoblock") or {}
+
+
 class Exec:
+    """Order execution. Paper mode never touches the network for orders."""
+
     def __init__(self, live: bool):
         self.live = live
         self.client = None
         if live:
             from py_clob_client.client import ClobClient  # pip install py-clob-client
-            self.client = ClobClient(CLOB, chain_id=137, key=os.environ["PM_PRIVATE_KEY"],
+            key = os.environ.get("PM_PRIVATE_KEY")
+            if not key:
+                raise SystemExit("PM_PRIVATE_KEY is not set (put it in .env, see scripts/pm_weather/DEPLOY.md)")
+            self.client = ClobClient(CLOB, chain_id=137, key=key,
                                      signature_type=int(os.environ.get("PM_SIGNATURE_TYPE", "1")),
-                                     funder=os.environ.get("PM_FUNDER"))
+                                     funder=os.environ.get("PM_FUNDER") or None)
             self.client.set_api_creds(self.client.create_or_derive_api_creds())
 
-    def order(self, token: str, side: str, price: float, size: float, kind: str = "GTC"):
+    def usdc_balance(self) -> float | None:
         if not self.live:
-            return {"paper": True}
+            return None
+        from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+        r = self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
+        return int(r.get("balance", 0)) / 1e6  # USDC has 6 decimals
+
+    def tick(self, token: str) -> float:
+        if not self.live:
+            return 0.001
+        return float(self.client.get_tick_size(token))
+
+    def buy(self, token: str, price: float, usd: float) -> tuple[float, float] | None:
+        """Fill-and-kill BUY at <= price for ~usd. Returns (shares, usdc_spent) actually filled."""
+        shares = int(usd / price * 100) / 100
+        if not self.live:
+            return shares, round(shares * price, 4)
         from py_clob_client.clob_types import OrderArgs, OrderType
-        o = self.client.create_order(OrderArgs(token_id=token, price=round(price, 3), size=round(size, 2), side=side))
-        return self.client.post_order(o, getattr(OrderType, kind))
+        o = self.client.create_order(OrderArgs(token_id=token, price=price, size=shares, side="BUY"))
+        r = self.client.post_order(o, OrderType.FAK) or {}
+        log({"event": "order_resp", "side": "BUY", "resp": r})
+        if not r.get("success"):
+            return None
+        got, spent = float(r.get("takingAmount") or 0), float(r.get("makingAmount") or 0)
+        if got <= 0:
+            return None
+        return got, spent
+
+    def sell_limit(self, token: str, price: float, shares: float) -> str | None:
+        if not self.live:
+            return None
+        from py_clob_client.clob_types import OrderArgs, OrderType
+        size = int(shares * 100) / 100
+        o = self.client.create_order(OrderArgs(token_id=token, price=price, size=size, side="SELL"))
+        r = self.client.post_order(o, OrderType.GTC) or {}
+        log({"event": "order_resp", "side": "SELL", "resp": r})
+        return r.get("orderID") if r.get("success") else None
+
+    def sell_now(self, token: str, price: float, shares: float):
+        if self.live:
+            from py_clob_client.clob_types import OrderArgs, OrderType
+            o = self.client.create_order(OrderArgs(token_id=token, price=price, size=int(shares * 100) / 100,
+                                                   side="SELL"))
+            log({"event": "order_resp", "side": "SELL_NOW", "resp": self.client.post_order(o, OrderType.FAK)})
+
+    def order_filled(self, order_id: str | None) -> bool | None:
+        """True if the resting order fully matched, False if live/partial, None if unknown."""
+        if not self.live or not order_id:
+            return None
+        o = self.client.get_order(order_id) or {}
+        st = str(o.get("status", "")).upper()
+        if st == "MATCHED":
+            return True
+        try:
+            return float(o.get("size_matched", 0)) >= float(o.get("original_size", 1)) - 1e-6
+        except (TypeError, ValueError):
+            return False
 
     def cancel(self, order_id: str | None):
         if self.live and order_id:
@@ -170,40 +244,61 @@ def load_state():
 
 def save_state(s):
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(s, indent=1))
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=1))
+    tmp.replace(STATE)
+
+
+def today_stats(state) -> tuple[int, float]:
+    """(entries opened today UTC, realised P&L of positions closed today UTC)."""
+    d = datetime.now(timezone.utc).date().isoformat()
+    opened = sum(1 for p in list(state["positions"].values()) + state["closed"] if p.get("opened", "")[:10] == d)
+    pnl = sum(p.get("pnl", 0) for p in state["closed"] if p.get("closed_at", "")[:10] == d)
+    return opened, pnl
+
+
+def _close(state, key, reason, pnl, **extra):
+    p = state["positions"].pop(key)
+    state["closed"].append({**p, "exit": reason, "pnl": pnl,
+                            "closed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **extra})
+    log({"event": reason, "key": key, "pnl": round(pnl, 2), **extra})
 
 
 def manage(state, ex: Exec, setup):
     """Take-profit / stop-loss / resolution for open positions."""
     for key, p in list(state["positions"].items()):
-        bid, _ = book(p["token"])
         evs = get_json(f"{GAMMA}/events?slug={p['slug']}")
         m = next((m for m in (evs[0]["markets"] if evs else []) if p["token"] in m["clobTokenIds"]), None)
+        # 1) take-profit order filled?
+        if ex.live:
+            if ex.order_filled(p.get("tp_order")):
+                _close(state, key, "take_profit", p["tp_price"] * p["shares"] - p["cost_total"])
+                continue
+        # 2) market resolved?
         if m and m.get("closed"):
             prices = json.loads(m["outcomePrices"])
             won = float(prices[0 if p["side"] == "yes" else 1]) > 0.5
-            pnl = (p["shares"] if won else 0) - p["cost_total"]
-            state["closed"].append({**p, "exit": "resolution", "pnl": pnl})
-            del state["positions"][key]
-            log({"event": "resolved", "key": key, "won": won, "pnl": round(pnl, 2)})
+            ex.cancel(p.get("tp_order"))
+            _close(state, key, "resolved", (p["shares"] if won else 0) - p["cost_total"], won=won,
+                   note="winning shares: redeem/claim on polymarket.com" if won and ex.live else "")
             continue
+        bid, _ = book(p["token"])
         if bid is None:
             continue
-        value = bid * p["shares"] - p["cost_total"] - taker_fee(p["shares"], bid)
-        tp_hit = p.get("tp_price") and bid >= p["tp_price"]
+        # 3) paper take-profit: someone would have bought at our resting price
+        if not ex.live and p.get("tp_price") and bid >= p["tp_price"]:
+            _close(state, key, "take_profit", p["tp_price"] * p["shares"] - p["cost_total"])
+            continue
+        # 4) stop-loss
         sl = setup.get("sl")
-        if tp_hit or (sl and value <= -sl):
-            reason = "take_profit" if tp_hit else "stop_loss"
-            if ex.live and reason == "stop_loss":
-                ex.cancel(p.get("tp_order"))
-                ex.order(p["token"], "SELL", bid, p["shares"], "FAK")
-            pnl = (p["tp_price"] * p["shares"] - p["cost_total"]) if tp_hit else value
-            state["closed"].append({**p, "exit": reason, "pnl": pnl})
-            del state["positions"][key]
-            log({"event": reason, "key": key, "bid": bid, "pnl": round(pnl, 2)})
+        value = bid * p["shares"] - p["cost_total"] - taker_fee(p["shares"], bid)
+        if sl and value <= -sl:
+            ex.cancel(p.get("tp_order"))
+            ex.sell_now(p["token"], bid, p["shares"])
+            _close(state, key, "stop_loss", value, bid=bid)
 
 
-def scan(state, ex: Exec, setup, stake: float, band, dry: bool = False):
+def scan(state, ex: Exec, setup, stake: float, band, limits: dict, dry: bool = False):
     now = datetime.now(timezone.utc)
     runs = latest_runs(now)
     if not runs:
@@ -282,41 +377,117 @@ def scan(state, ex: Exec, setup, stake: float, band, dry: bool = False):
     for s in signals:
         if s["slug"] not in best or s["edge"] > best[s["slug"]]["edge"]:
             best[s["slug"]] = s
-    for s in best.values():
+    for s in sorted(best.values(), key=lambda x: -x["edge"]):
         log({"event": "signal", **s})
-        if dry or len(state["positions"]) >= setup.get("max_open", 20):
+        if dry:
             continue
-        shares = round(stake / s["ask"], 2)
-        r = ex.order(s["token"], "BUY", s["ask"], shares, "FAK")
-        tp = setup.get("tp")
-        tp_price = round(min(0.99, (stake + tp) / shares + 0.0005), 3) if tp else None
-        tp_order = None
-        if tp_price and ex.live:
-            tp_order = (ex.order(s["token"], "SELL", tp_price, shares, "GTC") or {}).get("orderID")
+        if STOP_FILE.exists():
+            log({"event": "skip", "reason": f"kill switch {STOP_FILE} exists"})
+            return
+        opened, pnl_today = today_stats(state)
+        if len(state["positions"]) >= setup.get("max_open", 20):
+            log({"event": "skip", "reason": "max_open"}); return
+        if opened >= limits["max_trades_per_day"]:
+            log({"event": "skip", "reason": "max_trades_per_day"}); return
+        if pnl_today <= -limits["max_daily_loss"]:
+            log({"event": "skip", "reason": "max_daily_loss", "pnl_today": round(pnl_today, 2)}); return
+        if ex.live:
+            bal = ex.usdc_balance()
+            if bal is None or bal < stake * 1.02:
+                log({"event": "skip", "reason": "low_balance", "usdc": bal}); return
+        fill = ex.buy(s["token"], s["ask"], stake)
+        if not fill:
+            log({"event": "no_fill", "slug": s["slug"], "ask": s["ask"]})
+            continue
+        shares, spent = fill
+        cost_total = spent + taker_fee(shares, spent / shares)
+        tp, tp_price, tp_order = setup.get("tp"), None, None
+        if tp:
+            t = ex.tick(s["token"])
+            raw = (cost_total + tp) / shares
+            tp_price = min(1 - t, math.ceil(raw / t - 1e-9) * t)
+            tp_price = round(tp_price, 4)
+            if ex.live:
+                time.sleep(2)  # let the fill settle before listing the shares
+                tp_order = ex.sell_limit(s["token"], tp_price, shares)
+                if not tp_order:
+                    log({"event": "warn", "msg": "take-profit order not placed; will retry next loop", "slug": s["slug"]})
         key = f"{s['slug']}|{s['bucket']}|{s['side']}"
-        state["positions"][key] = {**s, "shares": shares, "cost_total": stake + taker_fee(shares, s["ask"]),
-                                   "tp_price": tp_price, "tp_order": tp_order, "entry_resp": str(r)[:200]}
-        log({"event": "entry", "key": key, "ask": s["ask"], "shares": shares, "tp_price": tp_price,
-             "live": ex.live})
+        state["positions"][key] = {**s, "shares": shares, "cost_total": round(cost_total, 4),
+                                   "tp_price": tp_price, "tp_order": tp_order,
+                                   "opened": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        save_state(state)
+        log({"event": "entry", "key": key, "price": round(spent / shares, 4), "shares": shares,
+             "usdc": round(spent, 2), "tp_price": tp_price, "live": ex.live})
+
+
+def retry_missing_tp(state, ex: Exec):
+    for key, p in state["positions"].items():
+        if ex.live and p.get("tp_price") and not p.get("tp_order"):
+            p["tp_order"] = ex.sell_limit(p["token"], p["tp_price"], p["shares"])
+
+
+def check(live: bool):
+    """Preflight: network, location, forecasts, markets, and (live) wallet + balance."""
+    ok = True
+    g = geoblock()
+    print(f"geoblock: {g or 'no answer (could not reach polymarket.com; orders will fail if this region is blocked)'}")
+    if g.get("blocked"):
+        print("  !! Polymarket blocks trading from this IP/region. Live orders will be rejected.")
+        ok = False
+    runs = latest_runs(datetime.now(timezone.utc), 1)
+    print(f"NBM forecast: {'latest run ' + runs[0][0].strftime('%Y-%m-%d %HZ') if runs else 'NOT reachable'}")
+    ok &= bool(runs)
+    ev = get_json(f"{GAMMA}/events?slug={event_slug('nyc', date.today() + timedelta(days=1))}")
+    print(f"Polymarket markets: {'ok' if ev else 'NOT reachable'}")
+    ok &= bool(ev)
+    if live:
+        try:
+            ex = Exec(True)
+            print(f"wallet: API key derived; funder {os.environ.get('PM_FUNDER') or '(signer address)'}; "
+                  f"signature type {os.environ.get('PM_SIGNATURE_TYPE', '1')}")
+            bal = ex.usdc_balance()
+            print(f"USDC available to trade: ${bal:.2f}")
+            if bal < 5:
+                print("  !! Deposit at least $5 USDC (recommended $60+: ~12 open positions at $5)")
+                ok = False
+        except SystemExit as e:
+            print(f"wallet: {e}"); ok = False
+        except Exception as e:
+            print(f"wallet: FAILED {e!r}"); ok = False
+    print("READY" if ok else "NOT READY")
+    return ok
 
 
 def main():
+    _env_file()
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="place REAL orders (default: paper)")
     ap.add_argument("--once", action="store_true", help="one scan, print signals, no trades")
+    ap.add_argument("--check", action="store_true", help="preflight check only (add --live to test the wallet)")
     ap.add_argument("--interval", type=int, default=600)
-    ap.add_argument("--stake", type=float, default=5.0)
+    ap.add_argument("--stake", type=float, default=float(os.environ.get("PM_STAKE", 5.0)))
     ap.add_argument("--band", default="0.46,0.56")
+    ap.add_argument("--max-trades-per-day", type=int, default=int(os.environ.get("PM_MAX_TRADES_PER_DAY", 5)))
+    ap.add_argument("--max-daily-loss", type=float, default=float(os.environ.get("PM_MAX_DAILY_LOSS", 15)))
     a = ap.parse_args()
+    if a.check:
+        raise SystemExit(0 if check(a.live) else 1)
     setup = json.loads(SETUP_FILE.read_text())
     band = tuple(float(x) for x in a.band.split(","))
-    ex = Exec(a.live)
-    log({"event": "start", "live": a.live, "setup": setup})
+    limits = {"max_trades_per_day": a.max_trades_per_day, "max_daily_loss": a.max_daily_loss}
+    if a.live and not a.once:
+        g = geoblock()
+        if g.get("blocked"):
+            raise SystemExit(f"Polymarket blocks trading from this location: {g}")
+    ex = Exec(a.live and not a.once)
+    log({"event": "start", "live": ex.live, "stake": a.stake, "limits": limits, "setup": setup})
     while True:
         state = load_state()
         try:
             manage(state, ex, setup)
-            scan(state, ex, setup, a.stake, band, dry=a.once)
+            retry_missing_tp(state, ex)
+            scan(state, ex, setup, a.stake, band, limits, dry=a.once)
         except Exception as e:  # keep the loop alive
             log({"event": "error", "error": repr(e)})
         save_state(state)
