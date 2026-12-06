@@ -64,9 +64,15 @@ python live.py once      # one round now
 
 - Orders are fill-or-kill limit orders at the live ask, re-checked against
   the model just before sending. Nothing is left resting on the book.
-- One order per bucket, ever. Limits in `.env`: `STAKE` ($5), `DAILY_MAX`
-  ($100/day), `MAX_OPEN` ($250 unsettled), `MAX_PER_CITY_DAY` (3).
+- Bet size grows with the edge (quarter Kelly), between `STAKE` ($5) and
+  `STAKE_MAX` ($15), and never above `MAX_RISK_PCT` (3%) of your balance, so
+  one loss can't wipe out the profit. Limits: `DAILY_MAX` ($100/day),
+  `MAX_OPEN` ($250 unsettled), `MAX_PER_CITY_DAY` (3).
+- One order per bucket, ever.
   Set `LIVE=no` to only print orders.
 - Emergency stop: `touch ~/weather_no_data/STOP` (remove the file to resume).
 - Every order and the exchange's reply are logged in `~/weather_no_data/live_orders.jsonl`.
 - Winnings must be claimed on polymarket.com ("Claim"); the bot does not redeem.
+
+`intraday.py` (same-day model using live airport METAR reports) is included
+but not used for trading yet: only 1 day of price history could be tested.
