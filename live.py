@@ -82,14 +82,80 @@ except ImportError:
 HOST = "https://clob.polymarket.com"
 
 
-def client():
+SIG_NAMES = {0: "plain wallet", 1: "email/Magic proxy", 2: "Gnosis Safe", 3: "deposit wallet (POLY_1271)"}
+
+
+def client(sig_type=None):
     key, funder = ENV.get("POLY_PRIVATE_KEY"), ENV.get("POLY_FUNDER")
     if not key or not funder:
         sys.exit("Missing POLY_PRIVATE_KEY or POLY_FUNDER in .env")
-    c = ClobClient(HOST, chain_id=137, key=key,
-                   signature_type=int(ENV.get("POLY_SIGNATURE_TYPE", 1)), funder=funder)
+    st = int(ENV.get("POLY_SIGNATURE_TYPE", 1)) if sig_type is None else sig_type
+    c = ClobClient(HOST, chain_id=137, key=key, signature_type=st, funder=funder)
     c.set_api_creds(c.create_or_derive_api_key() if CLOB_V2 else c.create_or_derive_api_creds())
+    c.sig_type = st
     return c
+
+
+def is_sig_error(text):
+    t = str(text).lower()
+    return "signature" in t and ("invalid" in t or "not valid" in t)
+
+
+def save_sig_type(st):
+    """Write the working POLY_SIGNATURE_TYPE into .env so next runs use it."""
+    path = os.path.join(HERE, ".env")
+    lines = open(path).read().splitlines() if os.path.exists(path) else []
+    out, found = [], False
+    for line in lines:
+        if line.strip().startswith("POLY_SIGNATURE_TYPE"):
+            out.append(f"POLY_SIGNATURE_TYPE={st}")
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append(f"POLY_SIGNATURE_TYPE={st}")
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.chmod(path, 0o600)
+    ENV["POLY_SIGNATURE_TYPE"] = str(st)
+    print(f"Saved POLY_SIGNATURE_TYPE={st} ({SIG_NAMES.get(st)}) in .env")
+
+
+def send(c, p, price, shares):
+    order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side="BUY"),
+                           PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
+    return c.post_order(fix_signature(order), OrderType.FOK)
+
+
+def send_any_type(c, p, price, shares):
+    """Send the order; if Polymarket says the signature type is wrong, try the
+    other wallet types once and keep the one that works. Returns (client, resp)."""
+    try:
+        resp = send(c, p, price, shares)
+        err = None if not is_sig_error(resp) else str(resp)
+    except Exception as e:
+        if not is_sig_error(e):
+            raise
+        resp, err = None, str(e)
+    if err is None:
+        return c, resp
+    print(f"  signature rejected with type {c.sig_type} ({SIG_NAMES.get(c.sig_type)}); trying other wallet types")
+    for st in (3, 2, 1, 0):
+        if st == c.sig_type:
+            continue
+        try:
+            c2 = client(st)
+            r = send(c2, p, price, shares)
+        except Exception as e:
+            print(f"  type {st}: {str(e)[:120]}")
+            continue
+        if is_sig_error(r):
+            print(f"  type {st}: {str(r)[:120]}")
+            continue
+        print(f"  type {st} ({SIG_NAMES.get(st)}) accepted")
+        save_sig_type(st)
+        return c2, r
+    raise RuntimeError(err)
 
 
 def balance(c):
@@ -201,9 +267,7 @@ def trade_once():
                "city": p["city"], "date": p["date"], "bucket": p["bucket"], "price": price,
                "shares": shares, "cost": cost, "p_no": p["p_no"], "edge": round(edge, 4)}
         try:
-            order = c.create_order(OrderArgs(token_id=p["no_token"], price=price, size=shares, side="BUY"),
-                                   PartialCreateOrderOptions(neg_risk=p.get("neg_risk")))
-            resp = c.post_order(fix_signature(order), OrderType.FOK)
+            c, resp = send_any_type(c, p, price, shares)
         except Exception as e:
             row.update(status="error", error=str(e)[:300])
             record(row)
@@ -281,10 +345,59 @@ def check_signing(c):
         print("Test order failed:", e)
 
 
+def find_probe_market():
+    """A NO token whose cheapest ask is far above 0.20, so a 5-share FOK buy
+    at 0.20 cannot fill: Polymarket checks the signature and then kills it."""
+    lev = ClobClient(HOST, chain_id=137)
+    for e in w.fetch_events(closed=False)[:15]:
+        for m in e.get("markets") or []:
+            tok = w.no_token(m)
+            if not tok:
+                continue
+            try:
+                (ask, _), _ = best_ask(lev, tok)
+            except Exception:
+                continue
+            if ask and ask >= 0.6:
+                return {"no_token": tok, "neg_risk": bool(m.get("negRisk"))}, ask
+    return None, None
+
+
+def probe_types(current):
+    p, ask = find_probe_market()
+    if not p:
+        print("Wallet type test: no suitable market found right now")
+        return
+    print(f"Wallet type test (5 shares at 0.20 vs ask {ask:.2f}: cannot fill, costs nothing):")
+    good = None
+    for st in [current] + [t for t in (2, 3, 1, 0) if t != current]:
+        try:
+            c = client(st)
+            bal = balance(c)
+            r = send(c, p, 0.20, 5)
+            msg = str(r)
+        except Exception as e:
+            bal, msg = None, str(e)
+        ok = not is_sig_error(msg)
+        btxt = "?" if bal is None else f"${bal:.2f}"
+        print(f"  type {st} {SIG_NAMES[st]:28s} balance {btxt:>8s}  signature {'ACCEPTED' if ok else 'rejected'}"
+              f"  ({msg[:90]})")
+        if ok and good is None and bal:
+            good = st
+    if good is None:
+        print("  No type accepted. Your POLY_PRIVATE_KEY is probably not the key that controls this "
+              "Polymarket account: export it again on polymarket.com (Settings > Export private key).")
+    elif good != current:
+        save_sig_type(good)
+    else:
+        print(f"  Type {current} works.")
+
+
 def check():
     c = client()
     check_addresses(c)
     check_signing(c)
+    probe_types(c.sig_type)
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
     if SHARES:
         print(f"Fixed size: {SHARES:g} shares per bet")
