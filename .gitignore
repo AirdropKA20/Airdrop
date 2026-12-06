@@ -63,3 +63,6 @@ data/paper_log.jsonl
 data/research/
 Airdrop-bot.zip
 data/pm_weather/
+polymarket-weather-bot/.env
+polymarket-weather-bot/data/
+polymarket-weather-bot/logs/
