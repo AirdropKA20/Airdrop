@@ -516,10 +516,25 @@ if __name__ == "__main__":
     elif cmd == "once":
         trade_once()
     else:
+        import signal
+
+        def _too_long(*_):
+            raise TimeoutError("round took over 15 minutes (slow network?) - skipped")
+
+        signal.signal(signal.SIGALRM, _too_long)
         while True:
+            start = time.time()
             print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
+            signal.alarm(15 * 60)
             try:
                 trade_once()
-            except Exception as e:
-                print("run failed:", e)
-            time.sleep(w.LOOP_MINUTES * 60)
+            except BaseException as e:
+                if isinstance(e, KeyboardInterrupt):
+                    raise
+                print("run failed:", e, flush=True)
+            finally:
+                signal.alarm(0)
+            nxt = start + w.LOOP_MINUTES * 60
+            print(datetime.fromtimestamp(nxt).strftime("next round at %H:%M"), flush=True)
+            while time.time() < nxt:  # short naps so a phone that slept catches up at once
+                time.sleep(min(60, max(1, nxt - time.time())))
