@@ -394,13 +394,14 @@ def probe_types(current):
     print(f"Wallet type test (5 shares at 0.20 vs ask {ask:.2f}: cannot fill, costs nothing):")
     good = None
     for st in [current] + [t for t in (2, 3, 1, 0) if t != current]:
+        bal = None
         try:
             c = client(st)
             bal = balance(c)
             r = send(c, p, 0.20, 5)
             msg = str(r)
         except Exception as e:
-            bal, msg = None, str(e)
+            msg = str(e)
         ok = not is_sig_error(msg)
         btxt = "?" if bal is None else f"${bal:.2f}"
         print(f"  type {st} {SIG_NAMES[st]:28s} balance {btxt:>8s}  signature {'ACCEPTED' if ok else 'rejected'}"
