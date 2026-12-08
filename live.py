@@ -254,8 +254,8 @@ def trade_once():
             continue
         price = min(math.ceil(ask * 100 - 1e-9) / 100, it.MAX_NO)
         edge = p["p_no"] - price - w.fee_per_share(price, p.get("fee"))
-        if ask > it.MAX_NO or edge < it.MIN_EDGE:
-            print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
+        if ask < it.MIN_NO or ask > it.MAX_NO or edge < it.MIN_EDGE:
+            print(f"skip {tag}: live ask {ask:.3f} is outside {it.MIN_NO:.2f}-{it.MAX_NO:.2f} or edge {edge:+.1%} too small")
             continue
         available = sum(s for a, s in asks if a <= price + 1e-9)
         if SHARES and SHARES * price > bal:

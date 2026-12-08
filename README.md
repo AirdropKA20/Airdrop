@@ -62,8 +62,11 @@ show what has already happened:
   end above the lowest so far;
 - the rest of the day comes from the hourly model blend, corrected by how
   wrong the models are right now, with the uncertainty widened by 1.5x;
-- buy NO only if the bucket has <= 10% chance, NO costs 30-97c at the live
-  ask, edge >= 5c after fees, local time 09:00-23:00, airport report < 100 min old.
+- buy NO only if the model is >= 95% sure (backtest: 99.9% of such calls won),
+  the live ask is **47-65c** (cheaper means the market strongly disagrees and
+  was usually right), edge >= 5c after fees, airport report < 100 min old;
+  highs from 09:00 local, **lows only from 12:00** (early lows were 4 of the
+  7 backtest losses: a cold front can push the low down later in the day).
 
 Backtest (2 weeks, 77 city markets, 1,000+ city-days, recorded midpoint
 prices + 5c): 94-98% wins. With 3°F extra forecast error added: 84-93% wins,
@@ -98,3 +101,12 @@ python live.py once      # one round now
 
 `intraday.py` (same-day model using live airport METAR reports) is included
 but not used for trading yet: only 1 day of price history could be tested.
+
+### Check the rules with real prices: `python intraday.py review`
+
+Backtests can only use recorded *midpoint* prices, which overstate what you can
+actually buy at. So every round the bot logs each confident call with its real
+price to `~/weather_no_data/seen.jsonl`, and `python intraday.py review` scores
+them against how the markets settled, by price band and confidence. After a
+few days it shows the true win rate and return of the 47-65c rule. Trust that
+table over any backtest.

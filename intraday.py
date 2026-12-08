@@ -162,13 +162,16 @@ def model_at(now_ep, day_start_ep, day_end_ep, obs, hourly, unit, low_market):
 # ---------------------------------------------------------------- live scan
 # Same-day rules (backtest: 2 weeks, 77 city markets, prices + 5c, extra
 # forecast error added: 84-98% wins). Only TODAY's markets are traded.
-START_HOUR = 9        # local hour from which today's market is traded
+START_HOUR = 9        # local hour from which today's highs are traded
+LOW_START_HOUR = 12   # daily lows only from noon: 4 of the 7 backtest losses were
+                      # early-morning lows that a cold front pushed lower later
 END_HOUR = 23
 SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
-MAX_YES = 0.10        # the bucket must have <= 10% chance
+MAX_YES = 0.05        # model must be >= 95% sure (backtest: 99.9% of those won)
 MIN_EDGE = 0.05       # model P(NO) - price - fee
-MIN_NO = 0.30
-MAX_NO = 0.97
+MIN_NO = 0.47         # buy NO only between 47c and 65c: a cheaper NO means the
+MAX_NO = 0.65         # market strongly disagrees (Madrid 13C @42c lost)
+SEEN = os.path.join(w.HOME, "seen.jsonl")
 MAX_OBS_AGE_MIN = 100  # skip a city if its latest airport report is older
 
 
@@ -185,14 +188,15 @@ def scan_today(verbose=True):
         if not (city and d and st in w.STATIONS and st != "HKO" and c and c.get("tz")):
             continue
         now_l = w.local_now(c["tz"])
-        if d == now_l.date() and START_HOUR <= now_l.hour < END_HOUR:
+        first = LOW_START_HOUR if city.endswith("-low") else START_HOUR
+        if d == now_l.date() and first <= now_l.hour < END_HOUR:
             todays.append((e, city, d, st, c))
     if verbose:
         print(f"{len(todays)} markets are on their own day right now (local {START_HOUR}:00-{END_HOUR}:00).")
     if not todays:
         return []
     obs = fetch_metars(sorted({t[3] for t in todays}), hours=36)
-    hourly_cache, picks = {}, []
+    hourly_cache, picks, seen = {}, [], []
     now_ep = int(datetime.now(timezone.utc).timestamp())
     for e, city, d, st, c in todays:
         low = city.endswith("-low")
@@ -223,6 +227,10 @@ def scan_today(verbose=True):
             p_yes = p_final(observed, rem_mu, rem_sd, b[0], b[1], low)
             fee = w.fee_per_share(no_price, m.get("feeSchedule"))
             edge = (1 - p_yes) - no_price - fee
+            if p_yes <= 0.15:  # shadow log: every confident call with its real price, scored by `review`
+                seen.append({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
+                             "city": city, "date": d.isoformat(), "bucket": m.get("groupItemTitle"),
+                             "p_no": round(1 - p_yes, 4), "no_price": no_price})
             if not (p_yes <= MAX_YES and edge >= MIN_EDGE and MIN_NO <= no_price <= MAX_NO):
                 continue
             picks.append({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
@@ -234,6 +242,11 @@ def scan_today(verbose=True):
                           "tick": m.get("orderPriceMinTickSize"), "min_size": m.get("orderMinSize"),
                           "fee": m.get("feeSchedule"), "p_model": "intraday"})
     picks.sort(key=lambda r: r["edge"], reverse=True)
+    if seen:
+        os.makedirs(w.HOME, exist_ok=True)
+        with open(SEEN, "a") as f:
+            for r in seen:
+                f.write(json.dumps(r) + "\n")
     if verbose:
         print(f"{len(picks)} picks.\n")
         for r in picks:
@@ -242,6 +255,48 @@ def scan_today(verbose=True):
                   f"{'low' if r['city'].endswith('-low') else 'high'} so far {r['forecast']:.1f}°{r['unit']}, "
                   f"rest of day {rest}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     return picks
+
+
+# ---------------------------------------------------------------- review
+def review():
+    """Score everything the bot has seen (real prices, logged each round)
+    against how the markets settled. Honest answer to: does the price band
+    and confidence rule really win?"""
+    if not os.path.exists(SEEN):
+        print("Nothing logged yet: run live.py (or `intraday.py scan`) for a day first.")
+        return
+    first = {}
+    for line in open(SEEN):
+        r = json.loads(line)
+        k = r["market_id"]
+        if k not in first or r["p_no"] > first[k]["p_no"]:
+            first[k] = r  # best-confidence sighting of each bucket
+    res = {}
+    for e in w.fetch_events(closed=True, days_back=6):
+        for m in e.get("markets") or []:
+            try:
+                pr = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+            except ValueError:
+                continue
+            if m["id"] in first and len(pr) == 2 and max(pr) > 0.99:
+                res[m["id"]] = pr[0] < 0.5  # NO won
+    rows = [(first[k], won) for k, won in res.items()]
+    print(f"{len(first)} buckets seen, {len(rows)} settled.\n")
+    if not rows:
+        return
+    print("price band (real NO price + 2c)   confidence   buckets  win%   ROI")
+    for lo, hi in ((0.30, 0.47), (0.47, 0.65), (0.65, 0.80), (0.80, 0.97)):
+        for conf in (0.85, 0.95):
+            t = [(r, won) for r, won in rows if lo <= r["no_price"] + 0.02 <= hi and r["p_no"] >= conf]
+            if not t:
+                continue
+            pnl = cost = 0.0
+            for r, won in t:
+                px = min(0.999, r["no_price"] + 0.02)
+                fee = 0.01 * px * (1 - px)
+                pnl += (1 - px - fee) if won else (-px - fee)
+                cost += px + fee
+            print(f"  NO {lo:.2f}-{hi:.2f}                    >= {conf:.0%}    {len(t):6d}  {100 * sum(w_ for _, w_ in t) / len(t):5.1f}%  {100 * pnl / cost:+6.1f}%")
 
 
 # ---------------------------------------------------------------- backtest
@@ -379,4 +434,4 @@ def run():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
-    {"collect": collect, "run": run, "scan": scan_today}[cmd]()
+    {"collect": collect, "run": run, "scan": scan_today, "review": review}[cmd]()
