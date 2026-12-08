@@ -30,6 +30,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import weather_no as w
+import intraday as it
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEDGER = os.path.join(w.HOME, "live_orders.jsonl")
@@ -210,7 +211,7 @@ def trade_once():
         print("*** LIVE MODE: real orders ***")
     else:
         print("Dry run (LIVE=no in .env): showing what it would buy.")
-    picks = w.scan(paper=False)
+    picks = it.scan_today()  # same-day markets only, using live airport reports
     if not picks:
         return
     if LIVE or ENV.get("POLY_PRIVATE_KEY"):
@@ -244,19 +245,22 @@ def trade_once():
         if spent_today + STAKE > DAILY_MAX or open_cost + STAKE > MAX_OPEN:
             print("Daily or open-position limit reached.")
             return
-        if bal < (SHARES * w.MAX_NO_PRICE if SHARES else STAKE):
+        if bal < (SHARES * it.MIN_NO if SHARES else STAKE):
             print(f"Balance ${bal:.2f} below stake.")
             return
         (ask, ask_size), asks = best_ask(c, p["no_token"])
         if ask is None:
             print(f"skip {tag}: no sellers")
             continue
-        price = min(math.ceil(ask * 100 - 1e-9) / 100, w.MAX_NO_PRICE)
+        price = min(math.ceil(ask * 100 - 1e-9) / 100, it.MAX_NO)
         edge = p["p_no"] - price - w.fee_per_share(price, p.get("fee"))
-        if ask > w.MAX_NO_PRICE or edge < w.MIN_EDGE:
+        if ask > it.MAX_NO or edge < it.MIN_EDGE:
             print(f"skip {tag}: live ask {ask:.3f} gives edge {edge:+.1%}")
             continue
         available = sum(s for a, s in asks if a <= price + 1e-9)
+        if SHARES and SHARES * price > bal:
+            print(f"skip {tag}: {SHARES:g} shares x {price:.2f} = ${SHARES * price:.2f} is more than your balance ${bal:.2f}")
+            continue
         stake = SHARES * price if SHARES else stake_for(p["p_no"], price, bal)
         if spent_today + stake > DAILY_MAX or open_cost + stake > MAX_OPEN:
             print("Daily or open-position limit reached.")

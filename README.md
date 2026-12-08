@@ -51,6 +51,28 @@ Judge it only after 100+ settled paper trades.
 
 ## Live trading (real money): `live.py`
 
+**Live trading uses only TODAY's markets** (`intraday.py scan_today`). The
+day-ahead picks above lost money live: their forecast error was learned from
+archived forecasts made hours before the day, so 1-2 days ahead the bot was
+overconfident (Buenos Aires 32°C, Shanghai 12°C losses: bets against the
+bucket the models pointed to). On the day itself the airport reports (METAR)
+show what has already happened:
+
+- a daily high can't end below the highest reading so far, a daily low can't
+  end above the lowest so far;
+- the rest of the day comes from the hourly model blend, corrected by how
+  wrong the models are right now, with the uncertainty widened by 1.5x;
+- buy NO only if the bucket has <= 10% chance, NO costs 30-97c at the live
+  ask, edge >= 5c after fees, local time 09:00-23:00, airport report < 100 min old.
+
+Backtest (2 weeks, 77 city markets, 1,000+ city-days, recorded midpoint
+prices + 5c): 94-98% wins. With 3°F extra forecast error added: 84-93% wins,
+still profitable. The recorded prices are midpoints, so live fills are fewer
+and less profitable than this; the bot re-checks the real ask before every order.
+
+`python intraday.py scan` shows today's picks without trading.
+
+
 Separate file, opt-in. Same picks as above, plus hard limits.
 
 ```

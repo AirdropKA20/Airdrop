@@ -5,8 +5,9 @@ far (and the final low can't be above the lowest so far). The rest of the day
 is forecast by the hourly model blend, shifted by how wrong the models are
 right now versus the latest observation.
 
-Used by weather_no.py for today's markets, and backtested by
-    python intraday.py collect     # ~15 days (METAR archive limit)
+Used by live.py (only today's markets are traded). Also:
+    python intraday.py scan        # show today's picks, no trading
+    python intraday.py collect     # backtest data, ~15 days (METAR archive limit)
     python intraday.py run
 """
 from __future__ import annotations
@@ -44,22 +45,37 @@ def metar_temp_c(rec):
 
 
 def fetch_metars(stations, hours=None, date_utc=None):
-    """{station: [(epoch, temp_c)]} sorted. Routine METARs only (no SPECI)."""
+    """{station: [(epoch, temp_c)]} sorted. Routine METARs only (no SPECI).
+    The API returns at most 400 reports per request, so each station is
+    fetched on its own, in chunks of 6 days."""
     out = defaultdict(list)
     sts = [s for s in stations if s != "HKO"]
-    for i in range(0, len(sts), 10):
-        params = {"ids": ",".join(sts[i:i + 10]), "format": "json"}
-        if hours:
-            params["hours"] = hours
-        if date_utc:
-            params["date"] = date_utc
-        d = w.get_json(METAR, params) or []
-        for r in d:
-            if (r.get("metarType") or "METAR") != "METAR":
-                continue
-            t = metar_temp_c(r)
-            if t is not None and r.get("obsTime"):
-                out[r["icaoId"]].append((int(r["obsTime"]), float(t)))
+    hours = hours or 3
+    now = datetime.now(timezone.utc)
+    jobs = []
+    for st in sts:
+        left, end = hours, now
+        while left > 0:
+            h = min(left, 144)
+            jobs.append((st, h, end))
+            left -= h
+            end -= timedelta(hours=h)
+
+    def get(job):
+        st, h, end = job
+        params = {"ids": st, "format": "json", "hours": h}
+        if end < now - timedelta(minutes=5):
+            params["date"] = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return st, w.get_json(METAR, params) or []
+
+    with ThreadPoolExecutor(8) as ex:
+        for st, d in ex.map(get, jobs):
+            for r in d:
+                if (r.get("metarType") or "METAR") != "METAR":
+                    continue
+                t = metar_temp_c(r)
+                if t is not None and r.get("obsTime"):
+                    out[r["icaoId"]].append((int(r["obsTime"]), float(t)))
     return {k: sorted(set(v)) for k, v in out.items()}
 
 
@@ -141,6 +157,91 @@ def model_at(now_ep, day_start_ep, day_end_ep, obs, hourly, unit, low_market):
     rem_mu = min(rest) if low_market else max(rest)
     rem_sd = max(1.0, 0.8 + 0.12 * hours_left) / to_f
     return observed, rem_mu, rem_sd, hours_left
+
+
+# ---------------------------------------------------------------- live scan
+# Same-day rules (backtest: 2 weeks, 77 city markets, prices + 5c, extra
+# forecast error added: 84-98% wins). Only TODAY's markets are traded.
+START_HOUR = 9        # local hour from which today's market is traded
+END_HOUR = 23
+SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
+MAX_YES = 0.10        # the bucket must have <= 10% chance
+MIN_EDGE = 0.05       # model P(NO) - price - fee
+MIN_NO = 0.30
+MAX_NO = 0.97
+MAX_OBS_AGE_MIN = 100  # skip a city if its latest airport report is older
+
+
+def scan_today(verbose=True):
+    """Picks (same format as weather_no.scan) for TODAY's markets only,
+    using the airport reports so far plus the hourly forecast for the rest
+    of the day."""
+    cal = w.load_calibration()  # only for each city's time zone
+    events = w.fetch_events(closed=False, days_back=1, days_ahead=1)
+    todays = []
+    for e in events:
+        city, d, st = w.city_of(e["slug"]), w.event_date(e), w.station_of(e)
+        c = cal.get(city)
+        if not (city and d and st in w.STATIONS and st != "HKO" and c and c.get("tz")):
+            continue
+        now_l = w.local_now(c["tz"])
+        if d == now_l.date() and START_HOUR <= now_l.hour < END_HOUR:
+            todays.append((e, city, d, st, c))
+    if verbose:
+        print(f"{len(todays)} markets are on their own day right now (local {START_HOUR}:00-{END_HOUR}:00).")
+    if not todays:
+        return []
+    obs = fetch_metars(sorted({t[3] for t in todays}), hours=36)
+    hourly_cache, picks = {}, []
+    now_ep = int(datetime.now(timezone.utc).timestamp())
+    for e, city, d, st, c in todays:
+        low = city.endswith("-low")
+        unit = c["unit"]
+        o = obs.get(st, [])
+        if not o or (now_ep - o[-1][0]) / 60 > MAX_OBS_AGE_MIN:
+            if verbose:
+                print(f"  skip {city}: no recent airport report from {st}")
+            continue
+        key = (st, unit)
+        if key not in hourly_cache:
+            lat, lon = w.STATIONS[st]
+            hourly_cache[key] = hourly_blend(lat, lon, d - timedelta(days=1), d + timedelta(days=1), unit)
+        s, end = local_bounds(d, c["tz"])
+        mod = model_at(now_ep, s, end, o, hourly_cache[key], unit, low)
+        if not mod:
+            continue
+        observed, rem_mu, rem_sd, _ = mod
+        rem_sd *= SD_MULT
+        for m in e.get("markets") or []:
+            b = w.parse_bucket(m.get("groupItemTitle") or m.get("question"))
+            if not b or not m.get("acceptingOrders", True) or m.get("closed"):
+                continue
+            bid = m.get("bestBid")
+            if bid is None:
+                continue
+            no_price = round(1 - float(bid), 4)
+            p_yes = p_final(observed, rem_mu, rem_sd, b[0], b[1], low)
+            fee = w.fee_per_share(no_price, m.get("feeSchedule"))
+            edge = (1 - p_yes) - no_price - fee
+            if not (p_yes <= MAX_YES and edge >= MIN_EDGE and MIN_NO <= no_price <= MAX_NO):
+                continue
+            picks.append({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
+                          "city": city, "date": d.isoformat(), "bucket": m.get("groupItemTitle"), "unit": unit,
+                          "forecast": round(observed, 1), "rest": None if rem_mu is None else round(rem_mu, 1),
+                          "sigma": round(rem_sd, 2), "p_yes": round(p_yes, 4), "no_price": no_price,
+                          "edge": round(edge, 4), "dist_f": None, "p_no": round(1 - p_yes, 4),
+                          "no_token": w.no_token(m), "neg_risk": bool(m.get("negRisk")),
+                          "tick": m.get("orderPriceMinTickSize"), "min_size": m.get("orderMinSize"),
+                          "fee": m.get("feeSchedule"), "p_model": "intraday"})
+    picks.sort(key=lambda r: r["edge"], reverse=True)
+    if verbose:
+        print(f"{len(picks)} picks.\n")
+        for r in picks:
+            rest = "-" if r["rest"] is None else f"{r['rest']:.1f}"
+            print(f"BUY NO  {r['city'][:17]:17s} {r['date']} {r['bucket']:>14s} @ {r['no_price']:.2f}  "
+                  f"{'low' if r['city'].endswith('-low') else 'high'} so far {r['forecast']:.1f}°{r['unit']}, "
+                  f"rest of day {rest}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
+    return picks
 
 
 # ---------------------------------------------------------------- backtest
@@ -277,4 +378,5 @@ def run():
 
 
 if __name__ == "__main__":
-    (collect if sys.argv[1:] == ["collect"] else run)()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
+    {"collect": collect, "run": run, "scan": scan_today}[cmd]()
