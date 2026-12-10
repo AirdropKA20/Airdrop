@@ -512,10 +512,67 @@ def check():
           f"MAX_OPEN=${MAX_OPEN:.0f}  MAX_PER_CITY_DAY={MAX_PER_CITY_DAY}")
 
 
+def report(days_back=10):
+    """Every filled order scored against how its market settled."""
+    rows = [r for r in ledger() if r.get("status") == "filled"]
+    if not rows:
+        print("No filled orders yet.")
+        return
+    first = min(r["date"] for r in rows)
+    res = {}
+    for e in w.fetch_events(closed=True, days_back=days_back):
+        for m in e.get("markets") or []:
+            try:
+                pr = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+            except ValueError:
+                continue
+            if len(pr) == 2 and max(pr) > 0.99:
+                res[str(m["id"])] = pr[0] < 0.5  # True = NO won
+    by_day, kinds, lines = {}, {}, []
+    tot = {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0, "open_cost": 0.0, "spent": 0.0}
+    for r in sorted(rows, key=lambda r: r["ts"]):
+        won = res.get(str(r["market_id"]))
+        shares, cost = r["shares"], r["cost"]
+        kind = "same-day" if r["date"] <= r["ts"][:10] else "day-ahead"
+        pnl = None if won is None else (shares * 1.0 - cost if won else -cost)
+        tag = "open" if won is None else "WON" if won else "LOST"
+        lines.append(f"{r['ts'][5:16].replace('T', ' ')}  {r['city'][:14]:14s} {r['date'][5:]} {r['bucket'][:15]:15s} NO {r['price']:.2f} x{shares:g}  "
+                     f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  ({kind})")
+        groups = [tot]
+        for key, bucket in ((r["ts"][:10], by_day), (kind, kinds)):
+            groups.append(bucket.setdefault(key, {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0,
+                                                  "open_cost": 0.0, "spent": 0.0}))
+        for t in groups:
+            t["n"] += 1
+            t["spent"] += cost
+            if won is None:
+                t["open"] += 1
+                t["open_cost"] += cost
+            else:
+                t["won" if won else "lost"] += 1
+                t["pnl"] += pnl
+    print("\n".join(lines))
+    def show(title, groups):
+        print(f"\n{title}")
+        for k, d in sorted(groups.items()):
+            done = d["won"] + d["lost"]
+            wr = f"{100 * d['won'] / done:3.0f}%" if done else "  - "
+            print(f"  {k:10s} bets {d['n']:3d}  won {d['won']:2d} lost {d['lost']:2d} open {d['open']:2d}  win {wr}  "
+                  f"settled P&L {d['pnl']:+7.2f}  spent ${d['spent']:.2f}  still open ${d['open_cost']:.2f}")
+    show("By day placed:", by_day)
+    show("By type:", kinds)
+    done = tot["won"] + tot["lost"]
+    print(f"\nTOTAL: {tot['n']} bets, spent ${tot['spent']:.2f}; settled {done} "
+          f"(won {tot['won']}, lost {tot['lost']}, win rate {100 * tot['won'] / done if done else 0:.0f}%), "
+          f"settled P&L {tot['pnl']:+.2f}; {tot['open']} still open (${tot['open_cost']:.2f} at risk). Fees not included.")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
     if cmd == "check":
         check()
+    elif cmd == "report":
+        report()
     elif cmd == "diag":
         diag()
     elif cmd == "once":

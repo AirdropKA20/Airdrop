@@ -98,6 +98,7 @@ python live.py once      # one round now
 - Emergency stop: `touch ~/weather_no_data/STOP` (remove the file to resume).
 - Every order and the exchange's reply are logged in `~/weather_no_data/live_orders.jsonl`.
 - Winnings must be claimed on polymarket.com ("Claim"); the bot does not redeem.
+- `python live.py report` scores every filled order against how its market settled (win rate, P&L by day and by type).
 
 `intraday.py` (same-day model using live airport METAR reports) is included
 but not used for trading yet: only 1 day of price history could be tested.
