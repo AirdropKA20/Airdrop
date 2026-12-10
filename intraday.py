@@ -227,6 +227,11 @@ def scan_today(verbose=True):
             p_yes = p_final(observed, rem_mu, rem_sd, b[0], b[1], low)
             fee = w.fee_per_share(no_price, m.get("feeSchedule"))
             edge = (1 - p_yes) - no_price - fee
+            ya = m.get("bestAsk")
+            if p_yes >= 0.85 and ya is not None:  # YES side, logged only (not traded)
+                seen.append({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
+                             "city": city, "date": d.isoformat(), "bucket": m.get("groupItemTitle"), "side": "YES",
+                             "p_no": round(p_yes, 4), "no_price": round(float(ya), 4)})
             if p_yes <= 0.15:  # shadow log: every confident call with its real price, scored by `review`
                 seen.append({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": m["id"],
                              "city": city, "date": d.isoformat(), "bucket": m.get("groupItemTitle"),
@@ -268,9 +273,9 @@ def review():
     first = {}
     for line in open(SEEN):
         r = json.loads(line)
-        k = r["market_id"]
+        k = (r["market_id"], r.get("side", "NO"))
         if k not in first or r["p_no"] > first[k]["p_no"]:
-            first[k] = r  # best-confidence sighting of each bucket
+            first[k] = r  # best-confidence sighting of each bucket and side
     res = {}
     for e in w.fetch_events(closed=True, days_back=6):
         for m in e.get("markets") or []:
@@ -278,25 +283,31 @@ def review():
                 pr = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
             except ValueError:
                 continue
-            if m["id"] in first and len(pr) == 2 and max(pr) > 0.99:
+            if len(pr) == 2 and max(pr) > 0.99:
                 res[m["id"]] = pr[0] < 0.5  # NO won
-    rows = [(first[k], won) for k, won in res.items()]
+    rows = []
+    for (mid, side), r in first.items():
+        if mid in res:
+            rows.append((r, res[mid] if side == "NO" else not res[mid]))
     print(f"{len(first)} buckets seen, {len(rows)} settled.\n")
     if not rows:
         return
-    print("price band (real NO price + 2c)   confidence   buckets  win%   ROI")
-    for lo, hi in ((0.30, 0.47), (0.47, 0.65), (0.65, 0.80), (0.80, 0.97)):
-        for conf in (0.85, 0.95):
-            t = [(r, won) for r, won in rows if lo <= r["no_price"] + 0.02 <= hi and r["p_no"] >= conf]
-            if not t:
-                continue
-            pnl = cost = 0.0
-            for r, won in t:
-                px = min(0.999, r["no_price"] + 0.02)
-                fee = 0.01 * px * (1 - px)
-                pnl += (1 - px - fee) if won else (-px - fee)
-                cost += px + fee
-            print(f"  NO {lo:.2f}-{hi:.2f}                    >= {conf:.0%}    {len(t):6d}  {100 * sum(w_ for _, w_ in t) / len(t):5.1f}%  {100 * pnl / cost:+6.1f}%")
+    print("side  price band (real price + 2c)   confidence   buckets  win%   ROI")
+    for side in ("NO", "YES"):
+        for lo, hi in ((0.30, 0.47), (0.47, 0.65), (0.65, 0.80), (0.80, 0.90), (0.90, 0.97)):
+            for conf in (0.85, 0.95):
+                t = [(r, won) for r, won in rows if r.get("side", "NO") == side
+                     and lo <= r["no_price"] + 0.02 <= hi and r["p_no"] >= conf]
+                if not t:
+                    continue
+                pnl = cost = 0.0
+                for r, won in t:
+                    px = min(0.999, r["no_price"] + 0.02)
+                    fee = 0.01 * px * (1 - px)
+                    pnl += (1 - px - fee) if won else (-px - fee)
+                    cost += px + fee
+                print(f"  {side:3s} {lo:.2f}-{hi:.2f}                    >= {conf:.0%}    {len(t):6d}  "
+                      f"{100 * sum(w_ for _, w_ in t) / len(t):5.1f}%  {100 * pnl / cost:+6.1f}%")
 
 
 # ---------------------------------------------------------------- backtest
