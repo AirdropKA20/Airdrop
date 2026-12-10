@@ -162,7 +162,7 @@ def model_at(now_ep, day_start_ep, day_end_ep, obs, hourly, unit, low_market):
 # ---------------------------------------------------------------- live scan
 # Same-day rules (backtest: 2 weeks, 77 city markets, prices + 5c, extra
 # forecast error added: 84-98% wins). Only TODAY's markets are traded.
-START_HOUR = 9        # local hour from which today's highs are traded
+START_HOUR = 7        # local hour from which today's highs are traded (95%+ calls win as often at 7h as at 9h)
 LOW_START_HOUR = 12   # daily lows only from noon: 4 of the 7 backtest losses were
                       # early-morning lows that a cold front pushed lower later
 END_HOUR = 23

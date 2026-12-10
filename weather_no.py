@@ -53,7 +53,7 @@ TOMORROW_CUTOFF_HOUR = 15   # tomorrow's markets: trade until 15:00 the day befo
 TODAY_LOW_CUTOFF_HOUR = 7   # today's daily-low markets: trade until 07:00
 CALIB_DAYS = 35
 MIN_CALIB_DAYS = 10
-LOOP_MINUTES = 30
+LOOP_MINUTES = 15
 
 HOME = os.path.join(os.path.expanduser("~"), "weather_no_data")
 LOG = os.path.join(HOME, "paper.jsonl")
