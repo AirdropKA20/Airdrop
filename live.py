@@ -528,7 +528,7 @@ def report(days_back=10):
                 continue
             if len(pr) == 2 and max(pr) > 0.99:
                 res[str(m["id"])] = pr[0] < 0.5  # True = NO won
-    by_day, kinds, lines = {}, {}, []
+    by_day, kinds, lines, conf = {}, {}, [], []
     tot = {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0, "open_cost": 0.0, "spent": 0.0}
     for r in sorted(rows, key=lambda r: r["ts"]):
         won = res.get(str(r["market_id"]))
@@ -536,8 +536,11 @@ def report(days_back=10):
         kind = "same-day" if r["date"] <= r["ts"][:10] else "day-ahead"
         pnl = None if won is None else (shares * 1.0 - cost if won else -cost)
         tag = "open" if won is None else "WON" if won else "LOST"
+        pn = r.get("p_no")
         lines.append(f"{r['ts'][5:16].replace('T', ' ')}  {r['city'][:14]:14s} {r['date'][5:]} {r['bucket'][:15]:15s} NO {r['price']:.2f} x{shares:g}  "
-                     f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  ({kind})")
+                     f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  P(no) {'?' if pn is None else f'{pn:.0%}'} ({kind})")
+        if won is not None and pn is not None:
+            conf.append((pn, r["price"], won, pnl))
         groups = [tot]
         for key, bucket in ((r["ts"][:10], by_day), (kind, kinds)):
             groups.append(bucket.setdefault(key, {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0,
@@ -561,6 +564,16 @@ def report(days_back=10):
                   f"settled P&L {d['pnl']:+7.2f}  spent ${d['spent']:.2f}  still open ${d['open_cost']:.2f}")
     show("By day placed:", by_day)
     show("By type:", kinds)
+    if conf:
+        print("\nDoes the model's confidence predict the result? (settled bets)")
+        for lo, hi, name in ((0, 0.90, "under 90%"), (0.90, 0.95, "90-95%"), (0.95, 1.01, "95% or more")):
+            t = [x for x in conf if lo <= x[0] < hi]
+            if t:
+                print(f"  model said {name:12s} bets {len(t):3d}  won {sum(x[2] for x in t):3d}  "
+                      f"win {100 * sum(x[2] for x in t) / len(t):4.0f}%  P&L {sum(x[3] for x in t):+6.2f}")
+        t = [x for x in conf if x[0] >= 0.95 and 0.47 <= x[1] <= 0.65]
+        print(f"\nNew rules (model >= 95% AND price 0.47-0.65) would have taken {len(t)} of {len(conf)} bets"
+              + (f": won {sum(x[2] for x in t)}, P&L {sum(x[3] for x in t):+.2f}" if t else ""))
     done = tot["won"] + tot["lost"]
     print(f"\nTOTAL: {tot['n']} bets, spent ${tot['spent']:.2f}; settled {done} "
           f"(won {tot['won']}, lost {tot['lost']}, win rate {100 * tot['won'] / done if done else 0:.0f}%), "
