@@ -169,8 +169,8 @@ END_HOUR = 23
 SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
 MAX_YES = 0.05        # model must be >= 95% sure (backtest: 99.9% of those won)
 MIN_EDGE = 0.05       # model P(NO) - price - fee
-MIN_NO = 0.47         # buy NO only between 47c and 65c: a cheaper NO means the
-MAX_NO = 0.65         # market strongly disagrees (Madrid 13C @42c lost)
+MIN_NO = 0.47         # real NO ask between 47c and 90c: cheaper means the market strongly
+MAX_NO = 0.90         # disagrees (Madrid 13C @42c lost); dearer leaves almost no profit
 SEEN = os.path.join(w.HOME, "seen.jsonl")
 MAX_OBS_AGE_MIN = 100  # skip a city if its latest airport report is older
 
