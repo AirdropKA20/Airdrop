@@ -1,8 +1,16 @@
-"""LIVE trading for the weather NO strategy in weather_no.py. REAL MONEY.
+"""LIVE trading on Polymarket's daily temperature markets. REAL MONEY.
 
     python live.py check     # test your keys and show your balance (no trading)
-    python live.py once      # one scan; orders only if LIVE=yes in .env
-    python live.py           # scan every 30 minutes
+    python live.py once      # one round; orders only if LIVE=yes in .env
+    python live.py           # a round every 5 minutes (STRATEGY=maker) or 15 (taker)
+    python live.py cancel    # cancel every limit order this bot placed
+    python live.py report    # every fill scored against how its market settled
+
+STRATEGY=maker (default): limit orders that wait in the order book, 1c above
+the best bid, on today's buckets: YES when the same-day model is >= 70% sure,
+NO when it is >= 90% sure, only at prices 0.47-0.65. Orders expire by
+themselves after MAKER_TTL_MIN minutes and are re-priced every round.
+STRATEGY=taker: the old rule (buy NO at the asking price).
 
 Settings and keys go in a file named .env next to this file (see README).
 Trades for real by default. Set LIVE=no in .env to only print what it would buy.
@@ -15,10 +23,8 @@ Safety limits (all in .env):
     DAILY_MAX         max $ of new buys per day (default 100)
     MAX_OPEN          max $ in unsettled positions (default 250)
     MAX_PER_CITY_DAY  max buckets per city per day (default 3; they tend to lose together)
+    MAX_ORDERS / LOSS_STOP / MAKER_*  see README (limit-order strategy)
 Create a file named STOP in ~/weather_no_data/ to block all new orders.
-
-Orders are fill-or-kill limit orders: they fill completely at the checked
-price or not at all. Nothing is left resting on the book.
 """
 from __future__ import annotations
 
@@ -68,16 +74,33 @@ DAILY_MAX = float(ENV.get("DAILY_MAX", 100))
 MAX_OPEN = float(ENV.get("MAX_OPEN", 250))
 MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 3))
 
+# Strategy. maker (default): limit orders that wait in the order book, on
+# today's weather buckets, YES when the model is >= MAKER_YES sure, NO when it
+# is >= MAKER_NO sure, price MAKER_MIN-MAKER_MAX. taker: the old rule (buy NO
+# at the asking price, 0.70-0.90, model >= 95%).
+STRATEGY = ENV.get("STRATEGY", "maker").lower()
+MAKER_YES = float(ENV.get("MAKER_YES", 0.70))
+MAKER_NO = float(ENV.get("MAKER_NO", 0.90))
+MAKER_MIN = float(ENV.get("MAKER_MIN", 0.47))
+MAKER_MAX = float(ENV.get("MAKER_MAX", 0.65))
+MAKER_IMPROVE = float(ENV.get("MAKER_IMPROVE", 0.01))  # bid this much above the best bid
+MAKER_TTL_MIN = float(ENV.get("MAKER_TTL_MIN", 15))     # orders expire by themselves after this
+MAKER_LOOP_MIN = float(ENV.get("MAKER_LOOP_MIN", 5))    # check prices and orders this often
+MAX_ORDERS = int(ENV.get("MAX_ORDERS", 6))              # resting orders at the same time
+LOSS_STOP = float(ENV.get("LOSS_STOP", 10))             # daily loss cap: today's fills down this much -> pause
+ORDERS_STATE = os.path.join(w.HOME, "maker_orders.json")
+
 
 try:  # Polymarket's current library (CLOB v2); the old one is rejected now
     import py_clob_client_v2 as clob
     from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, PartialCreateOrderOptions
     from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+    from py_clob_client_v2.clob_types import BookParams
     CLOB_V2 = True
 except ImportError:
     from py_clob_client.client import ClobClient
     from py_clob_client.clob_types import (OrderArgs, OrderType, PartialCreateOrderOptions,
-                                           AssetType, BalanceAllowanceParams)
+                                           AssetType, BalanceAllowanceParams, BookParams)
     CLOB_V2 = False
 
 HOST = "https://clob.polymarket.com"
@@ -96,10 +119,10 @@ def is_v2_position(token):
         return False
 
 
-def buy_args(token, price, size):
+def buy_args(token, price, size, expiration=0):
     if is_v2_position(token):
-        return OrderArgs(position_id=str(token), price=price, size=size, side="BUY")
-    return OrderArgs(token_id=str(token), price=price, size=size, side="BUY")
+        return OrderArgs(position_id=str(token), price=price, size=size, side="BUY", expiration=expiration)
+    return OrderArgs(token_id=str(token), price=price, size=size, side="BUY", expiration=expiration)
 
 
 SIG_NAMES = {0: "plain wallet", 1: "email/Magic proxy", 2: "Gnosis Safe", 3: "deposit wallet (POLY_1271)"}
@@ -310,6 +333,384 @@ def trade_once():
             per_city[(p["city"], p["date"])] = per_city.get((p["city"], p["date"]), 0) + 1
 
 
+# ---------------------------------------------------------------- maker (limit orders)
+ACTIVE = ("LIVE", "OPEN", "DELAYED", "UNMATCHED")
+
+
+def load_state():
+    try:
+        s = json.load(open(ORDERS_STATE))
+    except Exception:
+        s = {}
+    s.setdefault("orders", {})
+    s.setdefault("entered", [])
+    return s
+
+
+def save_state(s):
+    os.makedirs(w.HOME, exist_ok=True)
+    s["entered"] = sorted(set(s["entered"]))[-2000:]
+    tmp = ORDERS_STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f)
+    os.replace(tmp, ORDERS_STATE)
+
+
+def _field(x, name):
+    return x.get(name) if isinstance(x, dict) else getattr(x, name, None)
+
+
+def book_top(book):
+    """(best bid, best ask) of one token's own order book."""
+    out = []
+    for name in ("bids", "asks"):
+        px = [float(_field(a, "price")) for a in (_field(book, name) or []) if float(_field(a, "size")) > 0]
+        out.append((max(px) if px else None) if name == "bids" else (min(px) if px else None))
+    return out[0], out[1]
+
+
+def book_tops(c, tokens):
+    """{token: (best bid, best ask)} for many tokens: one request per 50 books
+    instead of one per book (a round took ~50 s the slow way)."""
+    tops, todo = {}, list(dict.fromkeys(t for t in tokens if t))
+    for i in range(0, len(todo), 50):
+        chunk = todo[i:i + 50]
+        try:
+            for book in c.get_order_books([BookParams(token_id=t) for t in chunk]) or []:
+                tok = str(_field(book, "asset_id") or "")
+                if tok in chunk:
+                    tops[tok] = book_top(book)
+        except Exception as e:
+            print(f"  batch order-book request failed ({str(e)[:80]}); asking one by one")
+        for t in chunk:
+            if t not in tops:
+                try:
+                    tops[t] = book_top(c.get_order_book(t))
+                except Exception as e:
+                    print(f"  no order book for token {t[:10]}...: {str(e)[:80]}")
+    return tops
+
+
+def side_quote(tops, b, side):
+    """Best bid and ask for buying `side`, counting orders on both tokens
+    (a YES ask at a is a NO bid at 1-a for the matching engine)."""
+    yb, ya = tops[b["yes_token"]]
+    nb, na = tops[b["no_token"]]
+    if side == "YES":
+        bids = [x for x in (yb, None if na is None else 1 - na) if x is not None]
+        asks = [x for x in (ya, None if nb is None else 1 - nb) if x is not None]
+    else:
+        bids = [x for x in (nb, None if ya is None else 1 - ya) if x is not None]
+        asks = [x for x in (na, None if yb is None else 1 - yb) if x is not None]
+    return (max(bids) if bids else 0.0), (min(asks) if asks else 1.0)
+
+
+def maker_price(bid, ask, tick):
+    """1c above the best bid but below the best ask; None unless that price is
+    inside MAKER_MIN-MAKER_MAX (a bucket the market already prices above the
+    band is skipped, not bid far below the market)."""
+    p = min(bid + MAKER_IMPROVE, ask - tick)
+    p = round(math.floor(p / tick + 1e-9) * tick, 4)
+    return p if MAKER_MIN - 1e-9 <= p <= MAKER_MAX + 1e-9 else None
+
+
+def order_state(c, oid):
+    """(status, shares matched) or (None, None) if Polymarket did not answer."""
+    try:
+        r = c.get_order(oid)
+    except Exception:
+        return None, None
+    if not isinstance(r, dict) or not r:
+        return None, None
+    return str(r.get("status") or "").upper(), float(r.get("size_matched") or 0)
+
+
+_RES = {"t": 0.0, "res": {}}
+
+
+def settled_results(days_back=5):
+    """{market_id: True if NO won}, refreshed at most every 30 minutes."""
+    if time.time() - _RES["t"] > 1800:
+        res = {}
+        for e in w.fetch_events(closed=True, days_back=days_back):
+            for m in e.get("markets") or []:
+                try:
+                    pr = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+                except ValueError:
+                    continue
+                if len(pr) == 2 and max(pr) > 0.99:
+                    res[str(m["id"])] = pr[0] < 0.5
+        _RES.update(t=time.time(), res=res)
+    return _RES["res"]
+
+
+def won_side(r, no_won):
+    return no_won if r.get("side", "NO") == "NO" else not no_won
+
+
+def day_pnl(rows, state, p_yes_now):
+    """P&L of today's (UTC) limit fills, for the daily loss cap. A settled
+    market counts at its result; an open one at the model's current chance of
+    winning, which comes from the airport readings so far, so late in a
+    city's day it is close to the final result."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    todays = [r for r in rows if r.get("strategy") == "maker" and r.get("status") == "filled"
+              and r["ts"][:10] == today]
+    old = state.get("marks", {})
+    marks = {}
+    for r in todays:
+        mid = str(r["market_id"])
+        if mid in p_yes_now:
+            marks[mid] = round(p_yes_now[mid], 4)
+        elif mid in old:
+            marks[mid] = old[mid]  # market left the model (late evening): keep its last value
+    state["marks"] = marks
+    res = settled_results() if todays else {}
+    pnl = 0.0
+    for r in todays:
+        mid = str(r["market_id"])
+        if res.get(mid) is not None:
+            pnl += (r["shares"] - r["cost"]) if won_side(r, res[mid]) else -r["cost"]
+            continue
+        p_side = r.get("p_side", 0.5) if mid not in marks else \
+            (marks[mid] if r.get("side") == "YES" else 1 - marks[mid])
+        pnl += p_side * r["shares"] - r["cost"]
+    return pnl
+
+
+def finish_order(state, oid, matched):
+    """Order is no longer resting: write its fill (if any) to the ledger."""
+    o = state["orders"].pop(oid, None)
+    if not o:
+        return
+    if matched and matched > 0:
+        state["entered"].append(o["key"])
+        cost = round(matched * o["price"], 4)
+        record({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": o["market_id"],
+                "city": o["city"], "date": o["date"], "bucket": o["bucket"], "side": o["side"],
+                "price": o["price"], "shares": matched, "cost": cost, "p_side": o["p_side"],
+                "p_no": o["p_side"] if o["side"] == "NO" else round(1 - o["p_side"], 4),
+                "status": "filled", "strategy": "maker", "order_id": oid})
+        print(f"FILLED {o['side']} {o['city']} {o['bucket']} {matched:g} sh @ {o['price']:.3f} = ${cost:.2f} "
+              f"(model {o['p_side']:.0%})")
+
+
+def cancel_orders(c, state, oids):
+    if not oids:
+        return
+    try:
+        c.cancel_orders(list(oids))
+    except Exception as e:
+        print(f"cancel failed ({str(e)[:100]}); orders expire by themselves within {MAKER_TTL_MIN:.0f} min")
+        return
+    for oid in oids:
+        st, matched = order_state(c, oid)
+        if st is None:
+            continue
+        if st not in ACTIVE:
+            finish_order(state, oid, matched)
+
+
+def near_band(b, side):
+    """Cheap pre-check with the market's own best bid/ask (no order-book call).
+    YES is bid at the YES best bid; NO at 1 - the YES best ask."""
+    x = b.get("best_bid") if side == "YES" else b.get("best_ask")
+    if x is None:
+        return True  # unknown: look at the order book
+    bid = float(x) if side == "YES" else 1 - float(x)
+    return MAKER_MIN - 0.10 <= bid + MAKER_IMPROVE <= MAKER_MAX + 0.05
+
+
+def maker_once(verbose=True):
+    keys = bool(ENV.get("POLY_PRIVATE_KEY"))
+    trading = LIVE and keys
+    print("*** LIVE MODE: real limit orders ***" if trading else
+          "Dry run (LIVE=no or no keys in .env): showing the orders it would place.")
+    c = client() if keys else ClobClient(HOST, chain_id=137)
+    state = load_state()
+
+    # 1) what happened to the orders already in the book
+    if trading:
+        for oid in list(state["orders"]):
+            o = state["orders"][oid]
+            st, matched = order_state(c, oid)
+            if st is None:
+                if time.time() > o.get("expires", 0) + 3600:  # unreadable long after expiry
+                    state["orders"].pop(oid)
+                continue
+            o["matched"] = matched
+            if st not in ACTIVE or matched >= o["size"] - 1e-9:
+                finish_order(state, oid, matched)
+    entered = set(state["entered"])
+    live_keys = {o["key"] for o in state["orders"].values()}
+
+    # 2) what the model wants now, and at what price
+    buckets = it.bucket_models(verbose)
+    want = {}
+    for b in buckets:
+        for side, p in (("YES", b["p_yes"]), ("NO", 1 - b["p_yes"])):
+            key = f"{b['market_id']}:{side}"
+            if p >= (MAKER_YES if side == "YES" else MAKER_NO) and (key not in entered or key in live_keys):
+                want[key] = (b, side, round(p, 4))
+    quotes, outside, check = {}, [], []
+    for key, (b, side, p) in want.items():
+        if key not in live_keys and not near_band(b, side):
+            outside.append(f"{side} {b['city']} {b['bucket']}")
+        else:
+            check.append(key)
+    tops = book_tops(c, [t for k in check for t in (want[k][0]["yes_token"], want[k][0]["no_token"])])
+    for key in check:
+        b, side, p = want[key]
+        tick = float(b.get("tick") or 0.01)
+        try:
+            bid, ask = side_quote(tops, b, side)
+        except KeyError:
+            continue  # order book did not load (already reported)
+        price = maker_price(bid, ask, tick)
+        if price is None:
+            outside.append(f"{side} {b['city']} {b['bucket']} (bid {bid:.2f})")
+            continue
+        quotes[key] = (b, side, p, price, bid, ask, tick)
+    if verbose:
+        print(f"Model is sure enough on {len(want)} bucket-sides (YES >= {MAKER_YES:.0%}, NO >= {MAKER_NO:.0%}); "
+              f"{len(quotes)} can be bid inside {MAKER_MIN:.2f}-{MAKER_MAX:.2f}, "
+              f"{len(outside)} are priced outside that" + (f" (e.g. {', '.join(outside[:3])})" if outside else ""))
+
+    # daily loss cap and STOP file: no new orders, and resting ones are cancelled
+    day = day_pnl(ledger(), state, {str(b["market_id"]): b["p_yes"] for b in buckets})
+    halt = ""
+    if os.path.exists(STOP):
+        halt = "STOP file found: no new orders (resting ones are cancelled)."
+    elif day <= -LOSS_STOP:
+        halt = (f"DAILY LOSS CAP: today's limit fills are at {day:+.2f}$ (settled results plus the model's "
+                f"current odds; LOSS_STOP={LOSS_STOP:g}). No new orders until 00:00 UTC.")
+
+    # 3) keep orders that are still right, cancel the rest
+    if trading:
+        stale = []
+        for oid, o in state["orders"].items():
+            k = o["key"]
+            if halt:
+                keep = False
+            elif o.get("matched", 0) > 0:      # partly filled: let the rest fill while the model agrees
+                keep = k in want
+            else:
+                q = quotes.get(k)
+                keep = bool(q) and abs(q[3] - o["price"]) < q[6] / 2 and time.time() < o.get("expires", 0) - 90
+            if keep:
+                quotes[k] = None
+                o.pop("cancel_requested", None)
+            else:
+                stale.append(oid)
+        if stale and not halt:
+            print(f"Cancelling {len(stale)} order(s) whose price moved or the model changed its mind.")
+        cancel_orders(c, state, stale)
+        for oid in stale:  # not confirmed yet: they expire by themselves
+            if oid in state["orders"]:
+                state["orders"][oid]["cancel_requested"] = True
+        entered = set(state["entered"])
+
+    # 4) limits
+    rows = ledger()
+    fills = [r for r in rows if r.get("status") == "filled"]
+    today = datetime.now(timezone.utc).date().isoformat()
+    resting = [o for o in state["orders"].values() if not o.get("cancel_requested")]
+    spent_today = sum(r["cost"] for r in fills if r["ts"][:10] == today) + \
+        sum(o["price"] * o["size"] for o in resting)
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    open_cost = sum(r["cost"] for r in fills if r["date"] >= cutoff)
+    per_city = {}
+    for r in fills:
+        per_city[(r["city"], r["date"])] = per_city.get((r["city"], r["date"]), 0) + 1
+    for o in resting:
+        if o.get("matched", 0) <= 0:
+            per_city[(o["city"], o["date"])] = per_city.get((o["city"], o["date"]), 0) + 1
+    bal = balance(c) if keys else None
+    print(f"Balance {'n/a (no keys)' if bal is None else f'${bal:.2f}'} | resting orders {len(resting)}/{MAX_ORDERS} | "
+          f"spent+reserved today ${spent_today:.2f}/{DAILY_MAX:.0f} | today's fills worth {day:+.2f}$ "
+          f"(daily loss cap -{LOSS_STOP:g})")
+    if halt:
+        print(halt)
+
+    # 5) new orders, most confident first
+    for key, q in sorted(((k, v) for k, v in quotes.items() if v), key=lambda kv: -kv[1][2]):
+        b, side, p, price, bid, ask, tick = q
+        if key in entered:
+            continue
+        tag = f"{side} {b['city']} {b['date']} {b['bucket']}"
+        if halt:
+            break
+        if len(resting) >= MAX_ORDERS:
+            print(f"{MAX_ORDERS} orders already resting (MAX_ORDERS).")
+            break
+        if per_city.get((b["city"], b["date"]), 0) >= MAX_PER_CITY_DAY:
+            if verbose:
+                print(f"skip {tag}: {MAX_PER_CITY_DAY} already for this city/day")
+            continue
+        size = max(SHARES or 5, float(b.get("min_size") or 5))
+        cost = round(size * price, 2)
+        if spent_today + cost > DAILY_MAX or open_cost + cost > MAX_OPEN:
+            print("Daily or open-position limit reached.")
+            break
+        reserved = sum(o["price"] * (o["size"] - o.get("matched", 0)) for o in resting)
+        if bal is not None and reserved + cost > bal:
+            print(f"Balance ${bal:.2f} too small for another order (${reserved:.2f} already reserved).")
+            break
+        line = (f"BID {tag} {size:g} sh @ {price:.3f} = ${cost:.2f} (model {p:.0%}; book {bid:.3f}/{ask:.3f}; "
+                f"so far {b['observed']}°{b['unit']}, rest of day {b['rest']})")
+        if not trading:
+            print("[dry run] " + line)
+            continue
+        expires = int(time.time() + 60 + MAKER_TTL_MIN * 60)
+        try:
+            token = b["yes_token"] if side == "YES" else b["no_token"]
+            order = c.create_order(buy_args(token, price, size, expires),
+                                   PartialCreateOrderOptions(neg_risk=b.get("neg_risk")))
+            order = fix_signature(order)
+            resp = c.post_order(order, OrderType.GTD, post_only=True) if CLOB_V2 else c.post_order(order, OrderType.GTD)
+        except Exception as e:
+            print(f"ERROR {line}: {str(e)[:200]}")
+            if is_sig_error(e):
+                print("  signature problem: run  python live.py check")
+            continue
+        resp = resp if isinstance(resp, dict) else {"raw": str(resp)}
+        oid = resp.get("orderID")
+        if not resp.get("success") or not oid:
+            print(f"NOT PLACED {line} -> {str(resp)[:200]}")
+            continue
+        o = {"key": key, "market_id": b["market_id"], "city": b["city"], "date": b["date"], "bucket": b["bucket"],
+             "side": side, "price": price, "size": size, "p_side": p, "matched": 0.0, "expires": expires,
+             "placed": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        state["orders"][oid] = o
+        save_state(state)  # at once: a round cut short (timeout, Ctrl+C) must not lose track of it
+        resting.append(o)
+        spent_today += cost
+        per_city[(b["city"], b["date"])] = per_city.get((b["city"], b["date"]), 0) + 1
+        print("PLACED " + line)
+    save_state(state)
+    if resting:
+        print("Resting orders: " + "; ".join(f"{o['side']} {o['city']} {o['bucket']} @ {o['price']:.3f}"
+                                             + (f" ({o['matched']:g} filled)" if o.get("matched") else "")
+                                             for o in resting))
+
+
+def maker_cancel_all():
+    """Cancel every limit order this bot placed (python live.py cancel)."""
+    state = load_state()
+    if not state["orders"]:
+        print("No resting orders from this bot.")
+        return
+    c = client()
+    oids = list(state["orders"])
+    cancel_orders(c, state, oids)
+    for oid in oids:
+        st, matched = order_state(c, oid)
+        if oid in state["orders"] and st is not None and st not in ACTIVE:
+            finish_order(state, oid, matched)
+    save_state(state)
+    print(f"Asked Polymarket to cancel {len(oids)} order(s); {len(state['orders'])} still tracked.")
+
+
 def short(a):
     return f"{a[:6]}...{a[-4:]}" if a and len(a) > 12 else str(a)
 
@@ -508,7 +909,14 @@ def check():
     print(f"Keys OK. USDC balance: ${balance(c):.2f}")
     if SHARES:
         print(f"Fixed size: {SHARES:g} shares per bet")
-    print(f"LIVE={'yes' if LIVE else 'no'}  STAKE=${STAKE:.0f}-{STAKE_MAX:.0f} (Kelly x{KELLY}, max {MAX_RISK_PCT}% of balance)  DAILY_MAX=${DAILY_MAX:.0f}  "
+    if STRATEGY == "maker":
+        print(f"STRATEGY=maker: limit orders, YES if model >= {MAKER_YES:.0%}, NO if model >= {MAKER_NO:.0%}, "
+              f"price {MAKER_MIN:.2f}-{MAKER_MAX:.2f}, bid +{MAKER_IMPROVE:.2f} over the best bid, orders live "
+              f"{MAKER_TTL_MIN:g} min, check every {MAKER_LOOP_MIN:g} min, max {MAX_ORDERS} resting, "
+              f"daily loss cap -${LOSS_STOP:g}")
+    else:
+        print("STRATEGY=taker: buy NO at the asking price (old rule)")
+    print(f"LIVE={'yes' if LIVE else 'no'}  DAILY_MAX=${DAILY_MAX:.0f}  "
           f"MAX_OPEN=${MAX_OPEN:.0f}  MAX_PER_CITY_DAY={MAX_PER_CITY_DAY}")
 
 
@@ -519,6 +927,11 @@ def report(days_back=10):
         print("No filled orders yet.")
         return
     first = min(r["date"] for r in rows)
+    try:  # look back far enough to find how the oldest fill settled
+        age = (datetime.now(timezone.utc).date() - datetime.fromisoformat(first).date()).days
+        days_back = max(days_back, age + 2)
+    except ValueError:
+        pass
     res = {}
     for e in w.fetch_events(closed=True, days_back=days_back):
         for m in e.get("markets") or []:
@@ -531,14 +944,17 @@ def report(days_back=10):
     by_day, kinds, lines, conf = {}, {}, [], []
     tot = {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0, "open_cost": 0.0, "spent": 0.0}
     for r in sorted(rows, key=lambda r: r["ts"]):
-        won = res.get(str(r["market_id"]))
+        nw = res.get(str(r["market_id"]))
+        won = None if nw is None else won_side(r, nw)
+        side = r.get("side", "NO")
         shares, cost = r["shares"], r["cost"]
-        kind = "same-day" if r["date"] <= r["ts"][:10] else "day-ahead"
+        kind = ("limit " + side) if r.get("strategy") == "maker" else \
+            ("same-day" if r["date"] <= r["ts"][:10] else "day-ahead")
         pnl = None if won is None else (shares * 1.0 - cost if won else -cost)
         tag = "open" if won is None else "WON" if won else "LOST"
-        pn = r.get("p_no")
-        lines.append(f"{r['ts'][5:16].replace('T', ' ')}  {r['city'][:14]:14s} {r['date'][5:]} {r['bucket'][:15]:15s} NO {r['price']:.2f} x{shares:g}  "
-                     f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  P(no) {'?' if pn is None else f'{pn:.0%}'} ({kind})")
+        pn = r.get("p_side", r.get("p_no"))
+        lines.append(f"{r['ts'][5:16].replace('T', ' ')}  {r['city'][:14]:14s} {r['date'][5:]} {r['bucket'][:15]:15s} {side:3s} {r['price']:.2f} x{shares:g}  "
+                     f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  P({side.lower()}) {'?' if pn is None else f'{pn:.0%}'} ({kind})")
         if won is not None and pn is not None:
             conf.append((pn, r["price"], won, pnl))
         groups = [tot]
@@ -566,14 +982,13 @@ def report(days_back=10):
     show("By type:", kinds)
     if conf:
         print("\nDoes the model's confidence predict the result? (settled bets)")
-        for lo, hi, name in ((0, 0.90, "under 90%"), (0.90, 0.95, "90-95%"), (0.95, 1.01, "95% or more")):
+        for lo, hi, name in ((0, 0.80, "under 80%"), (0.80, 0.90, "80-90%"), (0.90, 0.95, "90-95%"),
+                             (0.95, 1.01, "95% or more")):
             t = [x for x in conf if lo <= x[0] < hi]
             if t:
                 print(f"  model said {name:12s} bets {len(t):3d}  won {sum(x[2] for x in t):3d}  "
                       f"win {100 * sum(x[2] for x in t) / len(t):4.0f}%  P&L {sum(x[3] for x in t):+6.2f}")
-        t = [x for x in conf if x[0] >= 0.95 and 0.47 <= x[1] <= 0.65]
-        print(f"\nNew rules (model >= 95% AND price 0.47-0.65) would have taken {len(t)} of {len(conf)} bets"
-              + (f": won {sum(x[2] for x in t)}, P&L {sum(x[3] for x in t):+.2f}" if t else ""))
+
     done = tot["won"] + tot["lost"]
     print(f"\nTOTAL: {tot['n']} bets, spent ${tot['spent']:.2f}; settled {done} "
           f"(won {tot['won']}, lost {tot['lost']}, win rate {100 * tot['won'] / done if done else 0:.0f}%), "
@@ -588,28 +1003,57 @@ if __name__ == "__main__":
         report()
     elif cmd == "diag":
         diag()
+    elif cmd == "cancel":
+        maker_cancel_all()
     elif cmd == "once":
-        trade_once()
+        maker_once() if STRATEGY == "maker" else trade_once()
     else:
         import signal
 
+        maker = STRATEGY == "maker"
+        loop_min = MAKER_LOOP_MIN if maker else w.LOOP_MINUTES
+        limit_s = int(max(4, min(15, loop_min * 2)) * 60)
+
         def _too_long(*_):
-            raise TimeoutError("round took over 15 minutes (slow network?) - skipped")
+            raise TimeoutError(f"round took over {limit_s // 60} minutes (slow network?) - skipped")
+
+        def _term(*_):  # pkill: stop like Ctrl+C, so resting orders get cancelled
+            raise KeyboardInterrupt
 
         signal.signal(signal.SIGALRM, _too_long)
+        signal.signal(signal.SIGTERM, _term)
+        can_cancel = maker and LIVE and bool(ENV.get("POLY_PRIVATE_KEY"))
+        print(f"Strategy: {'limit orders (maker)' if maker else 'buy at the ask (taker)'}, every {loop_min:g} min. "
+              f"Ctrl+C or pkill stops the bot and cancels its resting orders.", flush=True)
         while True:
             start = time.time()
             print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
-            signal.alarm(15 * 60)
+            signal.alarm(limit_s)
             try:
-                trade_once()
+                maker_once() if maker else trade_once()
+            except KeyboardInterrupt:
+                signal.alarm(0)
+                if can_cancel:
+                    print("Stopping: cancelling resting orders...")
+                    try:
+                        maker_cancel_all()
+                    except Exception as e:
+                        print("cancel failed:", e, "- they expire by themselves within", MAKER_TTL_MIN, "min")
+                raise
             except BaseException as e:
-                if isinstance(e, KeyboardInterrupt):
-                    raise
                 print("run failed:", e, flush=True)
             finally:
                 signal.alarm(0)
-            nxt = start + w.LOOP_MINUTES * 60
+            nxt = start + loop_min * 60
             print(datetime.fromtimestamp(nxt).strftime("next round at %H:%M"), flush=True)
-            while time.time() < nxt:  # short naps so a phone that slept catches up at once
-                time.sleep(min(60, max(1, nxt - time.time())))
+            try:
+                while time.time() < nxt:  # short naps so a phone that slept catches up at once
+                    time.sleep(min(60, max(1, nxt - time.time())))
+            except KeyboardInterrupt:
+                if can_cancel:
+                    print("Stopping: cancelling resting orders...")
+                    try:
+                        maker_cancel_all()
+                    except Exception as e:
+                        print("cancel failed:", e, "- they expire by themselves within", MAKER_TTL_MIN, "min")
+                raise

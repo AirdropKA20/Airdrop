@@ -18,6 +18,7 @@ import os
 import re
 import statistics
 import sys
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -260,6 +261,112 @@ def scan_today(verbose=True):
                   f"{'low' if r['city'].endswith('-low') else 'high'} so far {r['forecast']:.1f}°{r['unit']}, "
                   f"rest of day {rest}  P(yes) {r['p_yes']:4.0%}  edge {r['edge']:+.1%}")
     return picks
+
+
+# ---------------------------------------------------------------- limit-order (maker) scan
+# The maker strategy runs every few minutes, so airport reports and forecasts
+# are cached: forecasts are refreshed once an hour, reports with one small
+# request per 20 airports (full 36-hour reload once an hour).
+_OBS = {"full": 0.0, "obs": {}}
+_FC = {}
+
+
+def recent_metars(stations):
+    sts = sorted(s for s in set(stations) if s != "HKO")
+    now = time.time()
+    missing = [s for s in sts if s not in _OBS["obs"]]
+    if now - _OBS["full"] > 3600:
+        _OBS["obs"].update(fetch_metars(sts, hours=36))
+        _OBS["full"] = now
+    else:
+        if missing:
+            _OBS["obs"].update(fetch_metars(missing, hours=36))
+        for i in range(0, len(sts), 20):
+            d = w.get_json(METAR, {"ids": ",".join(sts[i:i + 20]), "format": "json", "hours": 3}, tries=3) or []
+            for r in d:
+                if (r.get("metarType") or "METAR") != "METAR":
+                    continue
+                t = metar_temp_c(r)
+                if t is not None and r.get("obsTime") and r.get("icaoId") in _OBS["obs"]:
+                    _OBS["obs"][r["icaoId"]].append((int(r["obsTime"]), float(t)))
+    cut = now - 40 * 3600
+    for s in list(_OBS["obs"]):
+        _OBS["obs"][s] = sorted({x for x in _OBS["obs"][s] if x[0] >= cut})
+    return {s: _OBS["obs"].get(s, []) for s in sts}
+
+
+def cached_hourly(st, unit, d):
+    key = (st, unit, d.isoformat())
+    hit = _FC.get(key)
+    if hit and time.time() - hit[0] < 3600 and hit[1]:
+        return hit[1]
+    lat, lon = w.STATIONS[st]
+    h = hourly_blend(lat, lon, d - timedelta(days=1), d + timedelta(days=1), unit)
+    if h:
+        _FC[key] = (time.time(), h)
+    return h or (hit[1] if hit else {})
+
+
+def bucket_models(verbose=True):
+    """Every bucket of the markets that are on their own day right now, with
+    the model's P(YES) and the market data needed to place a limit order."""
+    cal = w.load_calibration()  # each city's time zone
+    events = w.fetch_events(closed=False, days_back=1, days_ahead=1)
+    todays = []
+    for e in events:
+        city, d, st = w.city_of(e["slug"]), w.event_date(e), w.station_of(e)
+        c = cal.get(city)
+        if not (city and d and st in w.STATIONS and st != "HKO" and c and c.get("tz")):
+            continue
+        now_l = w.local_now(c["tz"])
+        first = LOW_START_HOUR if city.endswith("-low") else START_HOUR
+        if d == now_l.date() and first <= now_l.hour < END_HOUR:
+            todays.append((e, city, d, st, c, now_l.hour))
+    if verbose:
+        print(f"{len(todays)} markets are on their own day right now.")
+    if not todays:
+        return []
+    obs = recent_metars([t[3] for t in todays])
+    now_ep = int(datetime.now(timezone.utc).timestamp())
+    out = []
+    for e, city, d, st, c, hour in todays:
+        low = city.endswith("-low")
+        unit = c["unit"]
+        o = obs.get(st, [])
+        if not o or (now_ep - o[-1][0]) / 60 > MAX_OBS_AGE_MIN:
+            if verbose:
+                print(f"  skip {city}: no recent airport report from {st}")
+            continue
+        hourly = cached_hourly(st, unit, d)
+        if not hourly:
+            if verbose:
+                print(f"  skip {city}: no forecast")
+            continue
+        s, end = local_bounds(d, c["tz"])
+        mod = model_at(now_ep, s, end, o, hourly, unit, low)
+        if not mod:
+            continue
+        observed, rem_mu, rem_sd, left = mod
+        rem_sd *= SD_MULT
+        for m in e.get("markets") or []:
+            b = w.parse_bucket(m.get("groupItemTitle") or m.get("question"))
+            if not b or not m.get("acceptingOrders", True) or m.get("closed"):
+                continue
+            try:
+                toks = json.loads(m.get("clobTokenIds") or "[]")
+                outs = json.loads(m.get("outcomes") or '["Yes", "No"]')
+                yes_tok, no_tok = toks[outs.index("Yes")], toks[outs.index("No")]
+            except (ValueError, IndexError):
+                continue
+            p_yes = p_final(observed, rem_mu, rem_sd, b[0], b[1], low)
+            out.append({"market_id": m["id"], "city": city, "date": d.isoformat(),
+                        "bucket": m.get("groupItemTitle"), "unit": unit, "low": low, "hour": hour,
+                        "observed": round(observed, 1), "rest": None if rem_mu is None else round(rem_mu, 1),
+                        "p_yes": round(p_yes, 4), "yes_token": yes_tok, "no_token": no_tok,
+                        "best_bid": m.get("bestBid"), "best_ask": m.get("bestAsk"),
+                        "neg_risk": bool(m.get("negRisk")), "tick": m.get("orderPriceMinTickSize"),
+                        "min_size": m.get("orderMinSize"), "fee": m.get("feeSchedule")})
+    return out
 
 
 # ---------------------------------------------------------------- review
