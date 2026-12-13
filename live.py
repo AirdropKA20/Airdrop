@@ -3,7 +3,7 @@
     python live.py check     # test your keys and show your balance (no trading)
     python live.py once      # one round; orders only if LIVE=yes in .env
     python live.py           # a round every 5 minutes (STRATEGY=maker) or 15 (taker)
-    python live.py cancel    # cancel every limit order this bot placed
+    python live.py cancel    # cancel this bot's limit orders (when it is not running)
     python live.py report    # every fill scored against how its market settled
 
 STRATEGY=maker (default): limit orders that wait in the order book, 1c above
@@ -1023,6 +1023,93 @@ def report(days_back=10):
           f"settled P&L {tot['pnl']:+.2f}; {tot['open']} still open (${tot['open_cost']:.2f} at risk). Fees not included.")
 
 
+_LOCK = None
+
+
+def single_instance():
+    """Only one copy may trade: two copies share one order list, so they would
+    place the same orders twice and lose track of each other's orders."""
+    global _LOCK
+    import fcntl
+    os.makedirs(w.HOME, exist_ok=True)
+    f = os.fdopen(os.open(os.path.join(w.HOME, "live.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        pid = f.read().strip()
+        print(f"Another copy of the bot is already running{f' (process {pid})' if pid else ''}. Run only one.\n"
+              f"To restart it:  pkill -f live.py   then start it again.")
+        sys.exit(1)
+    f.seek(0)
+    f.truncate()
+    f.write(str(os.getpid()))
+    f.flush()
+    _LOCK = f  # held until this process ends (even if it is killed)
+
+
+def main_loop():
+    import signal
+
+    maker = STRATEGY == "maker"
+    loop_min = MAKER_LOOP_MIN if maker else w.LOOP_MINUTES
+    limit_s = int(max(4, min(15, loop_min * 2)) * 60)
+    can_cancel = maker and LIVE and bool(ENV.get("POLY_PRIVATE_KEY"))
+
+    def _too_long(*_):
+        raise TimeoutError(f"round took over {limit_s // 60} minutes (slow network?) - skipped")
+
+    def _term(*_):  # pkill or a closed Termux session: stop like Ctrl+C, so resting orders get cancelled
+        raise KeyboardInterrupt
+
+    def say(*a):
+        try:
+            print(*a, flush=True)
+        except OSError:  # nobody reads the output any more (Ctrl+C also stops tee): carry on quietly
+            sys.stdout = sys.stderr = open(os.devnull, "w")
+
+    def stop():
+        # a second Ctrl+C or pkill must not cut the cancel short; a minute at most
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        if can_cancel:
+            signal.alarm(60)
+            try:
+                say("Stopping: cancelling resting orders...")
+                maker_cancel_all()
+            except BaseException as e:
+                say("cancel failed:", e, "- they expire by themselves within", MAKER_TTL_MIN, "min")
+            finally:
+                signal.alarm(0)
+        say("Bot stopped.")
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGALRM, _too_long)
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGHUP, _term)
+    say(f"Strategy: {'limit orders (maker)' if maker else 'buy at the ask (taker)'}, every {loop_min:g} min. "
+        f"Ctrl+C or pkill stops the bot and cancels its resting orders.")
+    while True:
+        start = time.time()
+        try:
+            try:
+                print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
+                signal.alarm(limit_s)
+                try:
+                    maker_once() if maker else trade_once()
+                finally:
+                    signal.alarm(0)
+            except (KeyboardInterrupt, BrokenPipeError):
+                raise
+            except BaseException as e:
+                print("run failed:", e, flush=True)
+            nxt = start + loop_min * 60
+            print(datetime.fromtimestamp(nxt).strftime("next round at %H:%M"), flush=True)
+            while time.time() < nxt:  # short naps so a phone that slept catches up at once
+                time.sleep(min(60, max(1, nxt - time.time())))
+        except (KeyboardInterrupt, BrokenPipeError):  # Ctrl+C, pkill, or the log/session is gone
+            stop()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
     if cmd == "check":
@@ -1032,56 +1119,11 @@ if __name__ == "__main__":
     elif cmd == "diag":
         diag()
     elif cmd == "cancel":
+        single_instance()
         maker_cancel_all()
     elif cmd == "once":
+        single_instance()
         maker_once() if STRATEGY == "maker" else trade_once()
     else:
-        import signal
-
-        maker = STRATEGY == "maker"
-        loop_min = MAKER_LOOP_MIN if maker else w.LOOP_MINUTES
-        limit_s = int(max(4, min(15, loop_min * 2)) * 60)
-
-        def _too_long(*_):
-            raise TimeoutError(f"round took over {limit_s // 60} minutes (slow network?) - skipped")
-
-        def _term(*_):  # pkill: stop like Ctrl+C, so resting orders get cancelled
-            raise KeyboardInterrupt
-
-        signal.signal(signal.SIGALRM, _too_long)
-        signal.signal(signal.SIGTERM, _term)
-        can_cancel = maker and LIVE and bool(ENV.get("POLY_PRIVATE_KEY"))
-        print(f"Strategy: {'limit orders (maker)' if maker else 'buy at the ask (taker)'}, every {loop_min:g} min. "
-              f"Ctrl+C or pkill stops the bot and cancels its resting orders.", flush=True)
-        while True:
-            start = time.time()
-            print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
-            signal.alarm(limit_s)
-            try:
-                maker_once() if maker else trade_once()
-            except KeyboardInterrupt:
-                signal.alarm(0)
-                if can_cancel:
-                    print("Stopping: cancelling resting orders...")
-                    try:
-                        maker_cancel_all()
-                    except Exception as e:
-                        print("cancel failed:", e, "- they expire by themselves within", MAKER_TTL_MIN, "min")
-                raise
-            except BaseException as e:
-                print("run failed:", e, flush=True)
-            finally:
-                signal.alarm(0)
-            nxt = start + loop_min * 60
-            print(datetime.fromtimestamp(nxt).strftime("next round at %H:%M"), flush=True)
-            try:
-                while time.time() < nxt:  # short naps so a phone that slept catches up at once
-                    time.sleep(min(60, max(1, nxt - time.time())))
-            except KeyboardInterrupt:
-                if can_cancel:
-                    print("Stopping: cancelling resting orders...")
-                    try:
-                        maker_cancel_all()
-                    except Exception as e:
-                        print("cancel failed:", e, "- they expire by themselves within", MAKER_TTL_MIN, "min")
-                raise
+        single_instance()
+        main_loop()

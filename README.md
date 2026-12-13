@@ -14,12 +14,14 @@ cp env.example .env && nano .env && chmod 600 .env
 python live.py check     # tests your keys, shows your USDC balance and the settings
 python live.py           # trades for real: a round every 5 minutes
 python live.py once      # one round now
-python live.py cancel    # cancel every limit order this bot placed
+python live.py cancel    # cancel this bot's limit orders (when it is not running)
 python live.py report    # every fill scored against how its market settled
 ```
 
-Run exactly **one** copy. Ctrl+C (or `pkill -f live.py`) cancels the bot's
-resting orders before it exits. Set `LIVE=no` in `.env` to only print orders.
+Only one copy can run: a second one refuses to start. Ctrl+C, `pkill -f live.py`
+or closing the Termux session cancels the bot's resting orders before it exits
+(`python live.py cancel` does the same when the bot is not running). Set
+`LIVE=no` in `.env` to only print orders.
 
 ### The strategy (STRATEGY=maker, the default)
 
