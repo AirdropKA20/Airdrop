@@ -360,18 +360,41 @@ def _field(x, name):
     return x.get(name) if isinstance(x, dict) else getattr(x, name, None)
 
 
-def book_top(book):
-    """(best bid, best ask) of one token's own order book."""
+def book_top(book, own_bids=None, own_asks=None):
+    """(best bid, best ask) of one token's order book, leaving out this bot's
+    own orders ({price: shares}); otherwise the bot would outbid itself."""
     out = []
-    for name in ("bids", "asks"):
-        px = [float(_field(a, "price")) for a in (_field(book, name) or []) if float(_field(a, "size")) > 0]
+    for name, own in (("bids", own_bids or {}), ("asks", own_asks or {})):
+        px = []
+        for a in _field(book, name) or []:
+            p, s = float(_field(a, "price")), float(_field(a, "size"))
+            if s - own.get(round(p, 4), 0.0) > 1e-6:
+                px.append(p)
         out.append((max(px) if px else None) if name == "bids" else (min(px) if px else None))
     return out[0], out[1]
 
 
-def book_tops(c, tokens):
-    """{token: (best bid, best ask)} for many tokens: one request per 50 books
-    instead of one per book (a round took ~50 s the slow way)."""
+def own_levels(orders, tokens_of):
+    """This bot's resting orders as order-book levels. Polymarket shows every
+    order in both books: a NO bid at p is also a YES ask at 1-p."""
+    bids, asks = {}, {}
+    for o in orders:
+        toks = (o.get("yes_token"), o.get("no_token")) if o.get("yes_token") else tokens_of.get(str(o["market_id"]))
+        left = o["size"] - o.get("matched", 0)
+        if not toks or left <= 0:
+            continue
+        mine, other = toks if o["side"] == "YES" else toks[::-1]
+        px = round(o["price"], 4)
+        bids.setdefault(mine, {})[px] = bids.get(mine, {}).get(px, 0.0) + left
+        asks.setdefault(other, {})[round(1 - px, 4)] = asks.get(other, {}).get(round(1 - px, 4), 0.0) + left
+    return bids, asks
+
+
+def book_tops(c, tokens, own_bids=None, own_asks=None):
+    """{token: (best bid, best ask)} for many tokens, without this bot's own
+    orders: one request per 50 books (a round took ~50 s one by one)."""
+    own_bids, own_asks = own_bids or {}, own_asks or {}
+    top = lambda tok, book: book_top(book, own_bids.get(tok), own_asks.get(tok))
     tops, todo = {}, list(dict.fromkeys(t for t in tokens if t))
     for i in range(0, len(todo), 50):
         chunk = todo[i:i + 50]
@@ -379,13 +402,13 @@ def book_tops(c, tokens):
             for book in c.get_order_books([BookParams(token_id=t) for t in chunk]) or []:
                 tok = str(_field(book, "asset_id") or "")
                 if tok in chunk:
-                    tops[tok] = book_top(book)
+                    tops[tok] = top(tok, book)
         except Exception as e:
             print(f"  batch order-book request failed ({str(e)[:80]}); asking one by one")
         for t in chunk:
             if t not in tops:
                 try:
-                    tops[t] = book_top(c.get_order_book(t))
+                    tops[t] = top(t, c.get_order_book(t))
                 except Exception as e:
                     print(f"  no order book for token {t[:10]}...: {str(e)[:80]}")
     return tops
@@ -558,7 +581,10 @@ def maker_once(verbose=True):
             outside.append(f"{side} {b['city']} {b['bucket']}")
         else:
             check.append(key)
-    tops = book_tops(c, [t for k in check for t in (want[k][0]["yes_token"], want[k][0]["no_token"])])
+    own_bids, own_asks = own_levels(state["orders"].values(),
+                                    {str(b["market_id"]): (b["yes_token"], b["no_token"]) for b in buckets})
+    tops = book_tops(c, [t for k in check for t in (want[k][0]["yes_token"], want[k][0]["no_token"])],
+                     own_bids, own_asks)
     for key in check:
         b, side, p = want[key]
         tick = float(b.get("tick") or 0.01)
@@ -594,9 +620,10 @@ def maker_once(verbose=True):
                 keep = False
             elif o.get("matched", 0) > 0:      # partly filled: let the rest fill while the model agrees
                 keep = k in want
-            else:
-                q = quotes.get(k)
-                keep = bool(q) and abs(q[3] - o["price"]) < q[6] / 2 and time.time() < o.get("expires", 0) - 90
+            else:  # keep while nobody bids above it and it is at most 1c over the next bid
+                q = quotes.get(k)  # q[4] = best bid of everyone else, q[3] = what we would bid now
+                keep = bool(q) and q[4] - q[6] / 2 <= o["price"] <= q[3] + q[6] / 2 \
+                    and time.time() < o.get("expires", 0) - 90
             if keep:
                 quotes[k] = None
                 o.pop("cancel_requested", None)
@@ -680,6 +707,7 @@ def maker_once(verbose=True):
             continue
         o = {"key": key, "market_id": b["market_id"], "city": b["city"], "date": b["date"], "bucket": b["bucket"],
              "side": side, "price": price, "size": size, "p_side": p, "matched": 0.0, "expires": expires,
+             "yes_token": b["yes_token"], "no_token": b["no_token"],
              "placed": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         state["orders"][oid] = o
         save_state(state)  # at once: a round cut short (timeout, Ctrl+C) must not lose track of it
