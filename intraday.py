@@ -162,14 +162,14 @@ def model_at(now_ep, day_start_ep, day_end_ep, obs, hourly, unit, low_market):
 # ---------------------------------------------------------------- live scan
 # Same-day rules (backtest: 2 weeks, 77 city markets, prices + 5c, extra
 # forecast error added: 84-98% wins). Only TODAY's markets are traded.
-START_HOUR = 7        # local hour from which today's highs are traded (95%+ calls win as often at 7h as at 9h)
+START_HOUR = 9        # local hour from which today's highs are traded (07:00 lost 2 of 3 real bets: too little observed data yet)
 LOW_START_HOUR = 12   # daily lows only from noon: 4 of the 7 backtest losses were
                       # early-morning lows that a cold front pushed lower later
 END_HOUR = 23
 SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
 MAX_YES = 0.05        # model must be >= 95% sure (backtest: 99.9% of those won)
 MIN_EDGE = 0.05       # model P(NO) - price - fee
-MIN_NO = 0.47         # real NO ask between 47c and 90c: cheaper means the market strongly
+MIN_NO = 0.70         # real NO ask between 70c and 90c: cheaper means the market strongly disagrees
 MAX_NO = 0.90         # disagrees (Madrid 13C @42c lost); dearer leaves almost no profit
 SEEN = os.path.join(w.HOME, "seen.jsonl")
 MAX_OBS_AGE_MIN = 100  # skip a city if its latest airport report is older
