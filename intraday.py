@@ -163,10 +163,10 @@ def model_at(now_ep, day_start_ep, day_end_ep, obs, hourly, unit, low_market):
 # ---------------------------------------------------------------- live scan
 # Same-day rules (backtest: 2 weeks, 77 city markets, prices + 5c, extra
 # forecast error added: 84-98% wins). Only TODAY's markets are traded.
-START_HOUR = 14       # local hour from which today's highs are traded. Test without forecast lookahead
-                      # (Nov 24 - Dec 15): from 09:00 +8% (morning fills lost), from 14:00 +23%
-LOW_START_HOUR = 12   # daily lows only from noon: 4 of the 7 backtest losses were
-                      # early-morning lows that a cold front pushed lower later
+START_HOUR = 14       # local hour from which today's highs are traded (live.py: START_HOUR in .env).
+                      # Round-by-round replay, Nov 24 - Dec 15: from 13:00 or 15:00 made less
+LOW_START_HOUR = 10   # daily lows (LOW_START_HOUR in .env). Same replay: from 12:00 made less,
+                      # 09:00 about the same; most of the profit comes from lows
 END_HOUR = 23
 SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
 MAX_YES = 0.05        # model must be >= 95% sure (backtest: 99.9% of those won)

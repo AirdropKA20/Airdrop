@@ -32,62 +32,83 @@ Every 5 minutes, for each city whose market day is today (local time):
    lowest. The rest of the day comes from the hourly forecast blend, corrected
    by how wrong it is right now, with its uncertainty widened 1.5x. That gives
    every bucket a chance of winning.
-2. It wants a bucket's **YES** when the model is at least **80%** sure, and its
-   **NO** when the model is at least **90%** sure.
+2. It wants a bucket's **YES** or **NO** when the model is at least **85%**
+   sure.
 3. It places a **limit buy 1c above the best bid**, only if that price is
-   between **0.47 and 0.65**, for **5 shares**. Orders are post-only: they
+   between **0.20 and 0.75**, for **5 shares**. Orders are post-only: they
    rest in the book and never buy at the asking price (no taker fee).
 4. Orders expire after 15 minutes. Every round, each order is kept, re-priced
    (the best bid moved) or cancelled (the model changed its mind). A bucket
    that got a fill is never bought again.
-5. Highs trade from 14:00 local, lows from 12:00, until 23:00. The airport
-   report must be less than 100 minutes old.
+5. Highs trade from 14:00 local, lows from 10:00, until 23:00 (`START_HOUR`
+   and `LOW_START_HOUR` in `.env`). The airport report must be less than 100
+   minutes old. At most 20 orders rest at once; the most confident go first.
 
 Most rounds take about 10 seconds. The first round each hour takes about a
 minute, because it downloads new forecasts.
 
 ### What to expect
 
-**Test.** It used every real Polymarket trade from Nov 24 to Dec 15 (22
-days), and only forecasts made a day earlier, so nothing the bot could not
-have known at that moment:
+**Test.** A replay of the bot round by round (every 5 minutes) on every real
+Polymarket trade from Nov 24 to Dec 15 (22 days, 92 city markets), with
+forecasts made a day earlier, so nothing the bot could not have known:
 
-- An order counts as filled when a real trade of at least 5 shares sold at
-  1c below our price, so we would have been first in line.
-- NO needs model >= 90%. Lows trade from 12:00 in every row.
+- Each round the bot places the orders it would have placed live: at most
+  `MAX_ORDERS`, most confident first, within the daily, balance and per-city
+  limits. Its price is 1c above the last real trade price at that moment.
+- An order fills only when a later real trade sold at or below its price, and
+  it pays its own price. A sudden drop between rounds fills it at the old,
+  worse price, as it would live.
+- Winnings come back 12 hours after the market's day ends (you claim them).
 
-| Rule | fills | won | return per $ (90% range) |
-|---|---|---|---|
-| Highs from 09:00, YES >= 70% (first version) | 109 (5 a day) | 62% | +8% (-6% to +21%) |
-| Highs from 14:00, YES >= 70% | 47 (2 a day) | 70% | +23% (+4% to +43%) |
-| **Highs from 14:00, YES >= 80% (current)** | **25 (1 a day)** | **76%**, avg price 0.58 | **+31%** (+4% to +55%) |
+The settings were picked on Nov 24 - Dec 7 and checked on Dec 8 - 15. Current
+settings, with `DAILY_MAX` equal to the balance:
 
-YES >= 80% cut the losing fills from 14 to 6 and the profit from $30 to $23
-(at 5 shares, 22 days): about **+$1 a day**. It was much better in the first
-half (Nov 24 - Dec 7: +44%) than in the second (Dec 8 - 15: +5%).
+| balance | `SHARES` | fills a day | won | $ a day (Nov 24 - Dec 7 / Dec 8 - 15) | worst day |
+|---|---|---|---|---|---|
+| $23 | 5 | 2.0 | 81% | **+1.59** (+1.81 / +1.20) | -$1.06 |
+| $50 | 5 | 2.8 | 84% | **+2.54** (+2.70 / +2.26) | -$0.40 |
+| $100 | 15 | 2.7 | 83% | **+4.51** (+4.78 / +4.05) | -$5.36 |
+| $200 | 20 | 2.8 | 84% | **+5.28** (+5.35 / +5.15) | -$9.06 |
 
-**Be realistic.** The first test (+20% with highs from 09:00) used archived
-forecasts. For the later hours of the day, those were made after the moment
-of the trade. Without them, morning trades lost money: the rest of the day
-still depends on the forecast, and traders with fresher information fill our
-bids when the model is wrong. The 14:00 start and YES >= 80% were picked
-after seeing this data, so treat them as likely, not proven. Adding each city's measured forecast
-bias to the model was also tested; it made results worse, so it is not used.
+- Most of the profit comes from daily lows: 92-95% of their fills won, at an
+  average price of about 0.52. Highs made little (71-78% won at 0.65-0.67).
+- Bigger orders help less and less. Sellers trade only a few shares at a time,
+  so a big order fills only partly.
+- No setting made $6 a day. If every order had always sat exactly 1c above
+  each trade (the best case), the numbers are about 30% higher.
+- At $23 the balance limits the bot: money in open bets and resting orders
+  cannot be used until the markets settle and you claim.
 
-**Things that did not work.** Buying the same picks at the asking price was
-5-8 points worse. Every other 0.47-0.65 strategy tested lost money, across
-15,455 closed markets of every kind.
+**The earlier tests were too optimistic.** They counted a fill 1c above every
+trade, including trades in sudden price moves that a bot checking every 5
+minutes cannot catch at that price. Replayed round by round, the settings
+used until Dec 16 (NO >= 90%, prices 0.47-0.65, 6 orders) made +$0.20 to
++$0.45 a day, and the first version (highs from 09:00, YES >= 70%) about broke
+even.
+That matches what the bot did live in mid-December.
 
-**Your 2-3 losses out of 10.** At an average price of 0.57 you need 57%
-wins to break even. Per 10 fills of 5 shares:
+**Be realistic.** 22 days is a short test, and these settings were picked from
+thousands tried, so expect less live. Adding each city's measured forecast
+bias made results worse, so it is not used.
 
-- 7 wins: about +$6.50
-- 6 wins: about +$1.50
-- 5 wins: about -$3.50
+**Things that did not work.** In the replay: NO at 80% (+$1.43 a day at $50),
+prices up to 0.85, bidding 2-3c above the best bid, a round every 2 minutes,
+and 6 resting orders (half the profit). Buying at the asking price was 5-8
+points worse. Every other 0.47-0.65 strategy tested lost money, across 15,455
+closed markets of every kind.
 
-**Judge it after about 30 fills** (about a month) with `python live.py report`. The report
-shows lines marked "limit YES" and "limit NO", and whether the model's
-confidence predicted the results.
+**Losses.** At an average price of 0.60 you need 60% wins to break even. Per
+10 fills of 5 shares:
+
+- 8 wins: about +$10
+- 7 wins: about +$5
+- 6 wins: about $0
+- 5 wins: about -$5
+
+**Judge it after about 40 fills** (2-3 weeks) with `python live.py report`:
+about 4 in 5 should win. The report shows lines marked "limit YES" and
+"limit NO", and whether the model's confidence predicted the results.
 
 ### Limits (all in `.env`)
 
@@ -95,12 +116,13 @@ confidence predicted the results.
 |---|---|---|
 | `SHARES` | 0 (= 5) | shares per order (Polymarket's minimum is 5) |
 | `LOSS_STOP` | 10 | **daily loss cap**, explained below |
-| `MAX_ORDERS` | 6 | limit orders resting at the same time |
+| `MAX_ORDERS` | 20 | limit orders resting at the same time |
 | `DAILY_MAX` | 100 (25 in env.example) | $ of fills plus resting orders per day. This is also the most one day's fills can lose. |
 | `MAX_OPEN` | 250 | $ in unsettled positions |
 | `MAX_PER_CITY_DAY` | 3 | buckets per city per day (they tend to lose together) |
-| `MAKER_YES` / `MAKER_NO` | 0.80 / 0.90 | how sure the model must be |
-| `MAKER_MIN` / `MAKER_MAX` | 0.47 / 0.65 | price band |
+| `MAKER_YES` / `MAKER_NO` | 0.85 / 0.85 | how sure the model must be |
+| `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.75 | price band |
+| `START_HOUR` / `LOW_START_HOUR` | 14 / 10 | local hour from which today's highs / lows are traded |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
 | `MAKER_TTL_MIN` | 15 | minutes before an order expires |
 | `MAKER_LOOP_MIN` | 5 | minutes between rounds |

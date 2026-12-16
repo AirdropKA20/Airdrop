@@ -7,9 +7,10 @@
     python live.py report    # every fill scored against how its market settled
 
 STRATEGY=maker (default): limit orders that wait in the order book, 1c above
-the best bid, on today's buckets: YES when the same-day model is >= 70% sure,
-NO when it is >= 90% sure, only at prices 0.47-0.65. Orders expire by
-themselves after MAKER_TTL_MIN minutes and are re-priced every round.
+the best bid, on today's buckets: YES or NO when the same-day model is >= 85%
+sure, only at prices 0.20-0.75; highs from 14:00 local, lows from 10:00.
+Orders expire by themselves after MAKER_TTL_MIN minutes and are re-priced
+every round.
 STRATEGY=taker: the old rule (buy NO at the asking price).
 
 Settings and keys go in a file named .env next to this file (see README).
@@ -79,14 +80,17 @@ MAX_PER_CITY_DAY = int(ENV.get("MAX_PER_CITY_DAY", 3))
 # is >= MAKER_NO sure, price MAKER_MIN-MAKER_MAX. taker: the old rule (buy NO
 # at the asking price, 0.70-0.90, model >= 95%).
 STRATEGY = ENV.get("STRATEGY", "maker").lower()
-MAKER_YES = float(ENV.get("MAKER_YES", 0.80))
-MAKER_NO = float(ENV.get("MAKER_NO", 0.90))
-MAKER_MIN = float(ENV.get("MAKER_MIN", 0.47))
-MAKER_MAX = float(ENV.get("MAKER_MAX", 0.65))
+MAKER_YES = float(ENV.get("MAKER_YES", 0.85))
+MAKER_NO = float(ENV.get("MAKER_NO", 0.85))
+MAKER_MIN = float(ENV.get("MAKER_MIN", 0.20))
+MAKER_MAX = float(ENV.get("MAKER_MAX", 0.75))
 MAKER_IMPROVE = float(ENV.get("MAKER_IMPROVE", 0.01))  # bid this much above the best bid
 MAKER_TTL_MIN = float(ENV.get("MAKER_TTL_MIN", 15))     # orders expire by themselves after this
 MAKER_LOOP_MIN = float(ENV.get("MAKER_LOOP_MIN", 5))    # check prices and orders this often
-MAX_ORDERS = int(ENV.get("MAX_ORDERS", 6))              # resting orders at the same time
+MAX_ORDERS = int(ENV.get("MAX_ORDERS", 20))             # resting orders at the same time
+# local hour from which today's highs / lows are traded (until 23:00)
+it.START_HOUR = int(ENV.get("START_HOUR", it.START_HOUR))
+it.LOW_START_HOUR = int(ENV.get("LOW_START_HOUR", it.LOW_START_HOUR))
 LOSS_STOP = float(ENV.get("LOSS_STOP", 10))             # daily loss cap: today's fills down this much -> pause
 ORDERS_STATE = os.path.join(w.HOME, "maker_orders.json")
 
@@ -941,7 +945,7 @@ def check():
         print(f"STRATEGY=maker: limit orders, YES if model >= {MAKER_YES:.0%}, NO if model >= {MAKER_NO:.0%}, "
               f"price {MAKER_MIN:.2f}-{MAKER_MAX:.2f}, bid +{MAKER_IMPROVE:.2f} over the best bid, orders live "
               f"{MAKER_TTL_MIN:g} min, check every {MAKER_LOOP_MIN:g} min, max {MAX_ORDERS} resting, "
-              f"daily loss cap -${LOSS_STOP:g}")
+              f"daily loss cap -${LOSS_STOP:g}, highs from {it.START_HOUR}:00, lows from {it.LOW_START_HOUR}:00 local")
     else:
         print("STRATEGY=taker: buy NO at the asking price (old rule)")
     print(f"LIVE={'yes' if LIVE else 'no'}  DAILY_MAX=${DAILY_MAX:.0f}  "
