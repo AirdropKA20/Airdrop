@@ -40,7 +40,7 @@ Every 5 minutes, for each city whose market day is today (local time):
 4. Orders expire after 15 minutes. Every round, each order is kept, re-priced
    (the best bid moved) or cancelled (the model changed its mind). A bucket
    that got a fill is never bought again.
-5. Highs trade from 09:00 local, lows from 12:00, until 23:00. The airport
+5. Highs trade from 14:00 local, lows from 12:00, until 23:00. The airport
    report must be less than 100 minutes old.
 
 Most rounds take about 10 seconds. The first round each hour takes about a
@@ -48,29 +48,31 @@ minute, because it downloads new forecasts.
 
 ### What to expect
 
-**Backtest.** The test used every real Polymarket trade from Nov 24 to Dec 7
-(14 days):
+**Test.** It used every real Polymarket trade from Nov 24 to Dec 15 (22
+days), and only forecasts made a day earlier, so nothing the bot could not
+have known at that moment:
 
 - An order counts as filled when a real trade of at least 5 shares sold at
   1c below our price, so we would have been first in line.
-- It used the model as it would have been at that moment.
+- YES needs model >= 70%, NO needs model >= 90%. Lows (from 12:00) are in
+  both rows.
 
-| | fills | won | return per $ |
+| Daily highs traded from | fills | won | return per $ |
 |---|---|---|---|
-| YES, model >= 70% | 31 | 74% | +33% |
-| NO, model >= 90% | 40 | 65% | +12% |
-| **Both** | **71 (5 a day)** | **69%**, avg price 0.57 | **+20%** (95% range +3% to +38%) |
+| 09:00 (old rule) | 109 (5 a day) | 62% | +8% (90% range -6% to +21%) |
+| **14:00 (current rule)** | **47 (2 a day)** | **70%**, avg price 0.57 | **+23%** (90% range +4% to +43%) |
 
-At 5 shares per fill, that was **+$41.75 in 14 days, about +$3 a day**. There
-were 3 losing days out of 14, and the worst day was -$12.40.
+The 14:00 rule made money in both halves (Nov 24 - Dec 7: +20%, Dec 8 - 15:
++31%), spread over 32 cities. At 5 shares per fill that is about **+$1.40 a
+day**.
 
-**Be realistic.** The backtest used clean forecasts:
-
-- With 1°F of extra forecast error it made +3% to +12% (59-64% won).
-- With 2°F it was about break-even.
-
-Live forecasts are often 1-2°F off, so expect anywhere from break-even to
-modestly positive.
+**Be realistic.** The first test (+20% with highs from 09:00) used archived
+forecasts. For the later hours of the day, those were made after the moment
+of the trade. Without them, morning trades lost money: the rest of the day
+still depends on the forecast, and traders with fresher information fill our
+bids when the model is wrong. The 14:00 start was picked after seeing this
+data, so treat it as likely, not proven. Adding each city's measured forecast
+bias to the model was also tested; it made results worse, so it is not used.
 
 **Things that did not work.** Buying the same picks at the asking price was
 5-8 points worse. Every other 0.47-0.65 strategy tested lost money, across
@@ -83,7 +85,7 @@ wins to break even. Per 10 fills of 5 shares:
 - 6 wins: about +$1.50
 - 5 wins: about -$3.50
 
-**Judge it after about 40 fills** with `python live.py report`. The report
+**Judge it after about 40 fills** (about 3 weeks) with `python live.py report`. The report
 shows lines marked "limit YES" and "limit NO", and whether the model's
 confidence predicted the results.
 
