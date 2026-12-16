@@ -8,7 +8,7 @@
 
 STRATEGY=maker (default): limit orders that wait in the order book, 1c above
 the best bid, on today's buckets: YES or NO when the same-day model is >= 85%
-sure, only at prices 0.20-0.75; highs from 14:00 local, lows from 10:00.
+sure, only at prices 0.20-0.65; highs from 14:00 local, lows from 10:00.
 Orders expire by themselves after MAKER_TTL_MIN minutes and are re-priced
 every round.
 STRATEGY=taker: the old rule (buy NO at the asking price).
@@ -83,7 +83,7 @@ STRATEGY = ENV.get("STRATEGY", "maker").lower()
 MAKER_YES = float(ENV.get("MAKER_YES", 0.85))
 MAKER_NO = float(ENV.get("MAKER_NO", 0.85))
 MAKER_MIN = float(ENV.get("MAKER_MIN", 0.20))
-MAKER_MAX = float(ENV.get("MAKER_MAX", 0.75))
+MAKER_MAX = float(ENV.get("MAKER_MAX", 0.65))
 MAKER_IMPROVE = float(ENV.get("MAKER_IMPROVE", 0.01))  # bid this much above the best bid
 MAKER_TTL_MIN = float(ENV.get("MAKER_TTL_MIN", 15))     # orders expire by themselves after this
 MAKER_LOOP_MIN = float(ENV.get("MAKER_LOOP_MIN", 5))    # check prices and orders this often

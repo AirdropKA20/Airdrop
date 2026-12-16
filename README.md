@@ -35,7 +35,7 @@ Every 5 minutes, for each city whose market day is today (local time):
 2. It wants a bucket's **YES** or **NO** when the model is at least **85%**
    sure.
 3. It places a **limit buy 1c above the best bid**, only if that price is
-   between **0.20 and 0.75**, for **5 shares**. Orders are post-only: they
+   between **0.20 and 0.65**, for **5 shares**. Orders are post-only: they
    rest in the book and never buy at the asking price (no taker fee).
 4. Orders expire after 15 minutes. Every round, each order is kept, re-priced
    (the best bid moved) or cancelled (the model changed its mind). A bucket
@@ -66,34 +66,37 @@ settings, with `DAILY_MAX` equal to the balance:
 
 | balance | `SHARES` | fills a day | won | $ a day (Nov 24 - Dec 7 / Dec 8 - 15) | worst day |
 |---|---|---|---|---|---|
-| $23 | 5 | 2.0 | 81% | **+1.59** (+1.81 / +1.20) | -$1.06 |
-| $50 | 5 | 2.8 | 84% | **+2.54** (+2.70 / +2.26) | -$0.40 |
-| $100 | 15 | 2.7 | 83% | **+4.51** (+4.78 / +4.05) | -$5.36 |
-| $200 | 20 | 2.8 | 84% | **+5.28** (+5.35 / +5.15) | -$9.06 |
+| $23 | 5 | 1.4 | 87% | **+2.12** (+1.95 / +2.43) | -$0.60 |
+| $50 | 5 | 1.4 | 87% | **+2.12** (+1.95 / +2.43) | -$0.60 |
+| $100 | 15 | 1.4 | 87% | **+3.68** (+2.94 / +4.97) | -$0.56 |
+| $200 | 20 | 1.4 | 87% | **+4.11** (+3.25 / +5.62) | -$0.56 |
 
-- Most of the profit comes from daily lows: 92-95% of their fills won, at an
-  average price of about 0.52. Highs made little (71-78% won at 0.65-0.67).
-- Bigger orders help less and less. Sellers trade only a few shares at a time,
-  so a big order fills only partly.
+- Daily lows made about two thirds of the profit: 93-94% of their fills won,
+  at an average price of about 0.42. Highs won 76-86% at 0.55-0.62.
+- At $23, a top price of 0.75 made less (+$1.59 a day, or +$1.36 with a $5
+  daily loss cap) and had worse days (down to -$3.30). Bids at 0.65-0.75 won
+  only 70% of the time and lost money. With $100 or more, 0.75 made more
+  (+$4.51 a day at $100, +$5.28 at $200), but with days down to -$5 to -$9.
+- With 5 shares, $23 is enough: $50 made the same. To earn more, raise
+  `SHARES` as the balance grows. Bigger orders help less and less, because
+  sellers trade only a few shares at a time, so a big order fills only partly.
 - No setting made $6 a day. If every order had always sat exactly 1c above
-  each trade (the best case), the numbers are about 30% higher.
-- At $23 the balance limits the bot: money in open bets and resting orders
-  cannot be used until the markets settle and you claim.
+  each trade (the best case), the numbers are about 5-20% higher.
 
 **The earlier tests were too optimistic.** They counted a fill 1c above every
 trade, including trades in sudden price moves that a bot checking every 5
 minutes cannot catch at that price. Replayed round by round, the settings
 used until Dec 16 (NO >= 90%, prices 0.47-0.65, 6 orders) made +$0.20 to
 +$0.45 a day, and the first version (highs from 09:00, YES >= 70%) about broke
-even.
-That matches what the bot did live in mid-December.
+even, with 56% of fills won. Live, that version won 8 of its first 14 settled
+fills (57%), so the replay matches real trading.
 
 **Be realistic.** 22 days is a short test, and these settings were picked from
 thousands tried, so expect less live. Adding each city's measured forecast
 bias made results worse, so it is not used.
 
 **Things that did not work.** In the replay: NO at 80% (+$1.43 a day at $50),
-prices up to 0.85, bidding 2-3c above the best bid, a round every 2 minutes,
+prices up to 0.75 or 0.85, bidding 2-3c above the best bid, a round every 2 minutes,
 and 6 resting orders (half the profit). Buying at the asking price was 5-8
 points worse. Every other 0.47-0.65 strategy tested lost money, across 15,455
 closed markets of every kind.
@@ -106,7 +109,7 @@ closed markets of every kind.
 - 6 wins: about $0
 - 5 wins: about -$5
 
-**Judge it after about 40 fills** (2-3 weeks) with `python live.py report`:
+**Judge it after about 30 fills** (about 3 weeks) with `python live.py report`:
 about 4 in 5 should win. The report shows lines marked "limit YES" and
 "limit NO", and whether the model's confidence predicted the results.
 
@@ -121,7 +124,7 @@ about 4 in 5 should win. The report shows lines marked "limit YES" and
 | `MAX_OPEN` | 250 | $ in unsettled positions |
 | `MAX_PER_CITY_DAY` | 3 | buckets per city per day (they tend to lose together) |
 | `MAKER_YES` / `MAKER_NO` | 0.85 / 0.85 | how sure the model must be |
-| `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.75 | price band |
+| `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.65 | price band |
 | `START_HOUR` / `LOW_START_HOUR` | 14 / 10 | local hour from which today's highs / lows are traded |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
 | `MAKER_TTL_MIN` | 15 | minutes before an order expires |
