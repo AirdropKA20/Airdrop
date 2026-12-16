@@ -91,6 +91,16 @@ MAX_ORDERS = int(ENV.get("MAX_ORDERS", 20))             # resting orders at the 
 # local hour from which today's highs / lows are traded (until 23:00)
 it.START_HOUR = int(ENV.get("START_HOUR", it.START_HOUR))
 it.LOW_START_HOUR = int(ENV.get("LOW_START_HOUR", it.LOW_START_HOUR))
+# trade only these cities / never these, comma-separated as in the market links (london, miami-low ...)
+it.CITIES = {c.strip().lower() for c in ENV.get("CITIES", "").split(",") if c.strip()}
+it.SKIP_CITIES = {c.strip().lower() for c in ENV.get("SKIP_CITIES", "").split(",") if c.strip()}
+
+
+def cities_line():
+    line = f"Cities: only these {len(it.CITIES)}: {', '.join(sorted(it.CITIES))}" if it.CITIES else "Cities: all"
+    if it.SKIP_CITIES:
+        line += f"; skipping {len(it.SKIP_CITIES)}: {', '.join(sorted(it.SKIP_CITIES))}"
+    return line
 LOSS_STOP = float(ENV.get("LOSS_STOP", 10))             # daily loss cap: today's fills down this much -> pause
 ORDERS_STATE = os.path.join(w.HOME, "maker_orders.json")
 
@@ -946,6 +956,7 @@ def check():
               f"price {MAKER_MIN:.2f}-{MAKER_MAX:.2f}, bid +{MAKER_IMPROVE:.2f} over the best bid, orders live "
               f"{MAKER_TTL_MIN:g} min, check every {MAKER_LOOP_MIN:g} min, max {MAX_ORDERS} resting, "
               f"daily loss cap -${LOSS_STOP:g}, highs from {it.START_HOUR}:00, lows from {it.LOW_START_HOUR}:00 local")
+        print(cities_line())
     else:
         print("STRATEGY=taker: buy NO at the asking price (old rule)")
     print(f"LIVE={'yes' if LIVE else 'no'}  DAILY_MAX=${DAILY_MAX:.0f}  "
@@ -1092,6 +1103,7 @@ def main_loop():
     signal.signal(signal.SIGHUP, _term)
     say(f"Strategy: {'limit orders (maker)' if maker else 'buy at the ask (taker)'}, every {loop_min:g} min. "
         f"Ctrl+C or pkill stops the bot and cancels its resting orders.")
+    say(cities_line())
     while True:
         start = time.time()
         try:

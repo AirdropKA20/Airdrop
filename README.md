@@ -43,6 +43,8 @@ Every 5 minutes, for each city whose market day is today (local time):
 5. Highs trade from 14:00 local, lows from 10:00, until 23:00 (`START_HOUR`
    and `LOW_START_HOUR` in `.env`). The airport report must be less than 100
    minutes old. At most 20 orders rest at once; the most confident go first.
+6. Cities listed in `SKIP_CITIES` are never traded. If `CITIES` is set, only
+   those cities are traded (see "Which cities" below).
 
 Most rounds take about 10 seconds. The first round each hour takes about a
 minute, because it downloads new forecasts.
@@ -82,6 +84,51 @@ settings, with `DAILY_MAX` equal to the balance:
   sellers trade only a few shares at a time, so a big order fills only partly.
 - No setting made $6 a day. If every order had always sat exactly 1c above
   each trade (the best case), the numbers are about 5-20% higher.
+
+### Which cities
+
+**Test.** For all 92 markets (48 highs and 44 lows), a year of airport
+reports (Dec 2025 - Nov 20 2026, read as the markets read them) and the
+forecasts made the day before. Every trading hour of every day, the bot's model
+was rebuilt and its calls of 85% or more on the buckets next to the reading so
+far were scored. No prices are involved, so this measures only how far the
+model can be trusted in each city.
+
+- The model's confident calls were wrong 1.4% of the time for a typical high
+  and 2.1% for a typical low. Lows are harder: they can still drop late in the
+  evening.
+- **Least predictable (`SKIP_CITIES`):** denver-low (wrong 14.5% of the time,
+  17% in Dec-Feb), austin-low (7.1%, 11% in Dec-Feb), munich-low (6.5%),
+  los-angeles-low (6.1%), beijing-low (5.7%), chengdu (5.5%), guangzhou (5.5%),
+  sao-paulo (6.8% in Dec-Feb) and san-francisco (6.3% in Dec-Feb).
+- **Most stable (wrong at most 1.5%, and at most 2% in Dec-Feb), 32 markets:**
+  amsterdam, ankara, atlanta, austin, busan, cape-town, dallas, denver,
+  guangzhou-low, houston, istanbul, jeddah-low, karachi, karachi-low, london,
+  london-low, los-angeles, lucknow, manila, mexico-city, miami, milan,
+  paris-low, qingdao, seattle-low, seoul-low, shanghai, shenzhen, singapore,
+  taipei-low, tel-aviv, tokyo-low.
+
+Then the round-by-round replay (Nov 24 - Dec 15, real prices, $23, 5 shares,
+`DAILY_MAX=25`, `LOSS_STOP=5`), trading each city list:
+
+| cities | fills in 22 days | won | $ a day, prices 0.45-0.65 | $ a day, 0.20-0.65 |
+|---|---|---|---|---|
+| only the 32 most stable | 4-5 | 100% | +0.31 to +0.41 | +0.38 to +0.39 |
+| all but the 9 least predictable | 16-18 | 83-94% | +0.83 to +1.21 | +1.88 to +2.00 |
+| all 92 | 18-21 | 86-94% | +0.99 to +1.36 | +2.12 to +2.27 |
+
+- The stable cities rarely give a bet. The market prices them well too, so
+  the model seldom disagrees with it. Most fills came from less predictable
+  cities, where the market gets it wrong more often.
+- When the model disagreed with the market (it was 85% sure, the price was
+  0.45-0.65), the 37 cities with a yearly error of 1.5% or less won 60 of 62
+  times; the others won 126 of 136.
+- 22 days give only 0 to 3 fills per city, too few to rank cities by profit.
+- Skipping the 9 least predictable cost about $0.15 a day in the replay. Their
+  few replay fills happened to win, but over a year the model was wrong 5-15%
+  of the time on them (the live Austin-low loss on Dec 15 is one example).
+- Prices 0.45-0.65 made about half as much as 0.20-0.65, at the same win rate:
+  a win at 0.30 pays more than twice what a win at 0.55 pays.
 
 **The earlier tests were too optimistic.** They counted a fill 1c above every
 trade, including trades in sudden price moves that a bot checking every 5
@@ -126,6 +173,8 @@ about 4 in 5 should win. The report shows lines marked "limit YES" and
 | `MAKER_YES` / `MAKER_NO` | 0.85 / 0.85 | how sure the model must be |
 | `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.65 | price band |
 | `START_HOUR` / `LOW_START_HOUR` | 14 / 10 | local hour from which today's highs / lows are traded |
+| `SKIP_CITIES` | (none; 9 in env.example) | never trade these, comma-separated as in the market links (`denver-low,austin-low`) |
+| `CITIES` | (all) | trade only these, e.g. the 32 most stable above |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
 | `MAKER_TTL_MIN` | 15 | minutes before an order expires |
 | `MAKER_LOOP_MIN` | 5 | minutes between rounds |
