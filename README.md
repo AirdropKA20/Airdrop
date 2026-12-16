@@ -128,7 +128,8 @@ Then the round-by-round replay (Nov 24 - Dec 15, real prices, $23, 5 shares,
   few replay fills happened to win, but over a year the model was wrong 5-15%
   of the time on them (the live Austin-low loss on Dec 15 is one example).
 - Prices 0.45-0.65 made about half as much as 0.20-0.65, at the same win rate:
-  a win at 0.30 pays more than twice what a win at 0.55 pays.
+  fewer fills, and each win pays less (a win at 0.30 pays $0.70 a share, a
+  win at 0.55 only $0.45).
 
 **The earlier tests were too optimistic.** They counted a fill 1c above every
 trade, including trades in sudden price moves that a bot checking every 5
