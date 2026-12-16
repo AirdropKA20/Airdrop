@@ -170,6 +170,13 @@ LOW_START_HOUR = 10   # daily lows (LOW_START_HOUR in .env). Same replay: from 1
 END_HOUR = 23
 CITIES = set()        # trade only these cities (empty = all); live.py: CITIES in .env, e.g. london,miami-low
 SKIP_CITIES = set()   # never trade these (live.py: SKIP_CITIES in .env)
+# The cities where, over a year of airport reports (Dec 2025 - Nov 2026), the model's sure calls were wrong
+# at most 1.5% of the time (and at most 2% in Dec-Feb). CITIES=stable in .env means these.
+STABLE_CITIES = {
+    "amsterdam", "ankara", "atlanta", "austin", "busan", "cape-town", "dallas", "denver", "guangzhou-low",
+    "houston", "istanbul", "jeddah-low", "karachi", "karachi-low", "london", "london-low", "los-angeles",
+    "lucknow", "manila", "mexico-city", "miami", "milan", "paris-low", "qingdao", "seattle-low", "seoul-low",
+    "shanghai", "shenzhen", "singapore", "taipei-low", "tel-aviv", "tokyo-low"}
 SD_MULT = 1.5         # widen the rest-of-day uncertainty (safety margin)
 MAX_YES = 0.05        # model must be >= 95% sure (backtest: 99.9% of those won)
 MIN_EDGE = 0.05       # model P(NO) - price - fee

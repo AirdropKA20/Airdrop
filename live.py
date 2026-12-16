@@ -2,7 +2,7 @@
 
     python live.py check     # test your keys and show your balance (no trading)
     python live.py once      # one round; orders only if LIVE=yes in .env
-    python live.py           # a round every 5 minutes (STRATEGY=maker) or 15 (taker)
+    python live.py           # a round every 5 minutes (STRATEGY=maker or ask) or 15 (taker)
     python live.py cancel    # cancel this bot's limit orders (when it is not running)
     python live.py report    # every fill scored against how its market settled
 
@@ -11,7 +11,11 @@ the best bid, on today's buckets: YES or NO when the same-day model is >= 85%
 sure, only at prices 0.20-0.65; highs from 14:00 local, lows from 10:00.
 Orders expire by themselves after MAKER_TTL_MIN minutes and are re-priced
 every round.
-STRATEGY=taker: the old rule (buy NO at the asking price).
+STRATEGY=ask: buys at the asking price (fill or kill, nothing rests in the
+book) on today's buckets: YES or NO when the model is >= ASK_P (75%) sure and
+the ask is inside ASK_MIN-ASK_MAX (0.45-0.65). More bets than maker, paid at
+the ask instead of the bid; meant for CITIES=stable.
+STRATEGY=taker: the old rule (buy NO at the asking price, day ahead).
 
 Settings and keys go in a file named .env next to this file (see README).
 Trades for real by default. Set LIVE=no in .env to only print what it would buy.
@@ -88,16 +92,39 @@ MAKER_IMPROVE = float(ENV.get("MAKER_IMPROVE", 0.01))  # bid this much above the
 MAKER_TTL_MIN = float(ENV.get("MAKER_TTL_MIN", 15))     # orders expire by themselves after this
 MAKER_LOOP_MIN = float(ENV.get("MAKER_LOOP_MIN", 5))    # check prices and orders this often
 MAX_ORDERS = int(ENV.get("MAX_ORDERS", 20))             # resting orders at the same time
+# STRATEGY=ask: buy at the asking price (fill or kill, nothing rests in the book)
+ASK_P = float(ENV.get("ASK_P", 0.75))        # buy a side when the model is at least this sure
+ASK_MIN = float(ENV.get("ASK_MIN", 0.45))    # ... and the asking price is inside this band
+ASK_MAX = float(ENV.get("ASK_MAX", 0.65))
+ASK_EDGE = float(ENV.get("ASK_EDGE", 0.05))  # ... and the model's chance is at least this far above the price
+ASK_SLIP = float(ENV.get("ASK_SLIP", 0.01))  # when the best ask is thin, pay up to this much above it
 # local hour from which today's highs / lows are traded (until 23:00)
 it.START_HOUR = int(ENV.get("START_HOUR", it.START_HOUR))
 it.LOW_START_HOUR = int(ENV.get("LOW_START_HOUR", it.LOW_START_HOUR))
-# trade only these cities / never these, comma-separated as in the market links (london, miami-low ...)
-it.CITIES = {c.strip().lower() for c in ENV.get("CITIES", "").split(",") if c.strip()}
-it.SKIP_CITIES = {c.strip().lower() for c in ENV.get("SKIP_CITIES", "").split(",") if c.strip()}
+# trade only these cities / never these, comma-separated as in the market links (london, miami-low ...);
+# the word "stable" in CITIES stands for the 32 most steady cities (intraday.STABLE_CITIES)
+def city_set(text):
+    out = set()
+    for c in text.split(","):
+        c = c.strip().lower()
+        if c == "stable":
+            out |= it.STABLE_CITIES
+        elif c:
+            out.add(c)
+    return out
+
+
+it.CITIES = city_set(ENV.get("CITIES", ""))
+it.SKIP_CITIES = city_set(ENV.get("SKIP_CITIES", ""))
 
 
 def cities_line():
-    line = f"Cities: only these {len(it.CITIES)}: {', '.join(sorted(it.CITIES))}" if it.CITIES else "Cities: all"
+    if it.CITIES == it.STABLE_CITIES:
+        line = f"Cities: only the {len(it.CITIES)} stable ones (CITIES=stable)"
+    elif it.CITIES:
+        line = f"Cities: only these {len(it.CITIES)}: {', '.join(sorted(it.CITIES))}"
+    else:
+        line = "Cities: all"
     if it.SKIP_CITIES:
         line += f"; skipping {len(it.SKIP_CITIES)}: {', '.join(sorted(it.SKIP_CITIES))}"
     return line
@@ -491,7 +518,7 @@ def day_pnl(rows, state, p_yes_now):
     winning, which comes from the airport readings so far, so late in a
     city's day it is close to the final result."""
     today = datetime.now(timezone.utc).date().isoformat()
-    todays = [r for r in rows if r.get("strategy") == "maker" and r.get("status") == "filled"
+    todays = [r for r in rows if r.get("strategy") in ("maker", "ask") and r.get("status") == "filled"
               and r["ts"][:10] == today]
     old = state.get("marks", {})
     marks = {}
@@ -736,6 +763,164 @@ def maker_once(verbose=True):
                                              for o in resting))
 
 
+# ---------------------------------------------------------------- ask (buy at the asking price)
+def near_ask_band(b, side):
+    """Cheap pre-check with the market's own best bid/ask (no order-book call).
+    YES is bought at the YES best ask; NO at 1 - the YES best bid."""
+    x = b.get("best_ask") if side == "YES" else b.get("best_bid")
+    if x is None:
+        return True  # unknown: look at the order book
+    price = float(x) if side == "YES" else 1 - float(x)
+    return ASK_MIN - 0.05 <= price <= ASK_MAX + 0.05
+
+
+def fill_of(resp, size, limit):
+    """(shares, dollars paid) of a fill-or-kill buy, from the exchange's answer: takingAmount is what we
+    got, makingAmount what we paid. Without usable numbers: the order's size at its limit price."""
+    try:
+        got, paid = float(resp.get("takingAmount")), float(resp.get("makingAmount"))
+        if size * 0.5 <= got <= size * 1.01 and 0 < paid / got <= 1:
+            return round(got, 4), round(paid, 4)
+    except (TypeError, ValueError):
+        pass
+    return size, round(size * limit, 4)
+
+
+def ask_once(verbose=True):
+    """One round of STRATEGY=ask: today's buckets the model is sure about (>= ASK_P), bought at the
+    asking price when it is inside ASK_MIN-ASK_MAX. Fill or kill: nothing is left resting in the book."""
+    keys = bool(ENV.get("POLY_PRIVATE_KEY"))
+    trading = LIVE and keys
+    print("*** LIVE MODE: real orders, bought at the asking price ***" if trading else
+          "Dry run (LIVE=no or no keys in .env): showing what it would buy.")
+    c = client() if keys else ClobClient(HOST, chain_id=137)
+    state = load_state()
+    if trading and state["orders"]:  # limit orders left over from STRATEGY=maker
+        print(f"Cancelling {len(state['orders'])} limit order(s) left over from the maker strategy.")
+        oids = list(state["orders"])
+        cancel_orders(c, state, oids)
+        for oid in oids:
+            st, matched = order_state(c, oid)
+            if oid in state["orders"] and st is not None and st not in ACTIVE:
+                finish_order(state, oid, matched)
+        save_state(state)
+    entered = set(state["entered"])
+
+    # 1) what the model is sure about, and what the market asks for it
+    buckets = it.bucket_models(verbose)
+    want = {}
+    for b in buckets:
+        for side, p in (("YES", b["p_yes"]), ("NO", 1 - b["p_yes"])):
+            key = f"{b['market_id']}:{side}"
+            if p >= ASK_P and key not in entered:
+                want[key] = (b, side, round(p, 4))
+    quotes, outside, check = {}, [], []
+    for key, (b, side, p) in want.items():
+        if near_ask_band(b, side):
+            check.append(key)
+        else:
+            outside.append(f"{side} {b['city']} {b['bucket']}")
+    tops = book_tops(c, [t for k in check for t in (want[k][0]["yes_token"], want[k][0]["no_token"])])
+    for key in check:
+        b, side, p = want[key]
+        try:
+            bid, ask = side_quote(tops, b, side)
+        except KeyError:
+            continue  # order book did not load (already reported)
+        if not ASK_MIN - 1e-9 <= ask <= min(ASK_MAX, p - ASK_EDGE) + 1e-9:
+            outside.append(f"{side} {b['city']} {b['bucket']} (ask {ask:.2f})")
+            continue
+        limit = min(ASK_MAX, p - ASK_EDGE, ask + ASK_SLIP)  # a thin best ask: up to ASK_SLIP more for the rest
+        # whole cents: Polymarket rejects a fill-or-kill buy whose dollar amount has more than 2 decimals
+        limit = math.floor(limit * 100 + 1e-9) / 100
+        if limit < ask - 1e-9:  # the ask sits between two cents (0.001 ticks): round it up
+            limit = math.ceil(ask * 100 - 1e-9) / 100
+        quotes[key] = (b, side, p, ask, round(limit, 2))
+    if verbose:
+        print(f"Model is sure enough on {len(want)} bucket-sides (>= {ASK_P:.0%}); {len(quotes)} are on sale inside "
+              f"{ASK_MIN:.2f}-{ASK_MAX:.2f}, {len(outside)} are priced outside that"
+              + (f" (e.g. {', '.join(outside[:3])})" if outside else ""))
+
+    # 2) limits: STOP file, daily loss cap, daily and open money, per city, balance
+    day = day_pnl(ledger(), state, {str(b["market_id"]): b["p_yes"] for b in buckets})
+    halt = ""
+    if os.path.exists(STOP):
+        halt = "STOP file found: no new orders."
+    elif day <= -LOSS_STOP:
+        halt = (f"DAILY LOSS CAP: today's fills are at {day:+.2f}$ (settled results plus the model's current odds; "
+                f"LOSS_STOP={LOSS_STOP:g}). No new orders until 00:00 UTC.")
+    fills = [r for r in ledger() if r.get("status") == "filled"]
+    today = datetime.now(timezone.utc).date().isoformat()
+    spent_today = sum(r["cost"] for r in fills if r["ts"][:10] == today)
+    bought_today = sum(1 for r in fills if r["ts"][:10] == today and r.get("strategy") == "ask")
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    open_cost = sum(r["cost"] for r in fills if r["date"] >= cutoff)
+    per_city = {}
+    for r in fills:
+        per_city[(r["city"], r["date"])] = per_city.get((r["city"], r["date"]), 0) + 1
+    bal = balance(c) if keys else None
+    print(f"Balance {'n/a (no keys)' if bal is None else f'${bal:.2f}'} | bought today {bought_today}, "
+          f"spent today ${spent_today:.2f}/{DAILY_MAX:.0f} | today's fills worth {day:+.2f}$ (daily loss cap -{LOSS_STOP:g})")
+    if halt:
+        print(halt)
+
+    # 3) buy, most confident first
+    for key, (b, side, p, ask, limit) in sorted(quotes.items(), key=lambda kv: -kv[1][2]):
+        tag = f"{side} {b['city']} {b['date']} {b['bucket']}"
+        if halt:
+            break
+        if per_city.get((b["city"], b["date"]), 0) >= MAX_PER_CITY_DAY:
+            if verbose:
+                print(f"skip {tag}: {MAX_PER_CITY_DAY} already for this city/day")
+            continue
+        size = float(math.ceil(max(SHARES or 5, float(b.get("min_size") or 5)) - 1e-9))  # whole shares, see above
+        cost = round(size * limit, 2)
+        if spent_today + cost > DAILY_MAX or open_cost + cost > MAX_OPEN:
+            print("Daily or open-position limit reached.")
+            break
+        if bal is not None and cost > bal:
+            print(f"skip {tag}: up to ${cost:.2f} is more than the balance ${bal:.2f}")
+            continue
+        line = (f"BUY {tag} {size:g} sh, ask {ask:.3f}, limit {limit:.3f} = up to ${cost:.2f} (model {p:.0%}; "
+                f"so far {b['observed']}°{b['unit']}, rest of day {b['rest']})")
+        if not trading:
+            print("[dry run] " + line)
+            spent_today += cost
+            per_city[(b["city"], b["date"])] = per_city.get((b["city"], b["date"]), 0) + 1
+            continue
+        try:
+            token = b["yes_token"] if side == "YES" else b["no_token"]
+            order = c.create_order(buy_args(token, limit, size), PartialCreateOrderOptions(neg_risk=b.get("neg_risk")))
+            resp = c.post_order(fix_signature(order), OrderType.FOK)
+        except Exception as e:  # also what a fill-or-kill that found too few shares at the price looks like
+            print(f"NOT FILLED {line}: {str(e)[:200]}")
+            if is_sig_error(e):
+                print("  signature problem: run  python live.py check")
+            continue
+        resp = resp if isinstance(resp, dict) else {"raw": str(resp)}
+        if not (resp.get("success") and str(resp.get("status") or "").lower() == "matched"):
+            print(f"NOT FILLED {line} -> {str(resp)[:200]}")
+            continue
+        shares, paid = fill_of(resp, size, limit)
+        price = round(paid / shares, 4)
+        record({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "market_id": b["market_id"],
+                "city": b["city"], "date": b["date"], "bucket": b["bucket"], "side": side, "price": price,
+                "shares": shares, "cost": paid, "p_side": p,
+                "p_no": p if side == "NO" else round(1 - p, 4),
+                "status": "filled", "strategy": "ask", "order_id": resp.get("orderID")})
+        state["entered"].append(key)
+        save_state(state)  # at once: a round cut short (timeout, Ctrl+C) must not buy it twice
+        spent_today += paid
+        open_cost += paid
+        bought_today += 1
+        if bal is not None:
+            bal -= paid
+        per_city[(b["city"], b["date"])] = per_city.get((b["city"], b["date"]), 0) + 1
+        print(f"FILLED {tag} {shares:g} sh @ {price:.3f} = ${paid:.2f} (model {p:.0%}; "
+              f"so far {b['observed']}°{b['unit']}, rest of day {b['rest']})")
+    save_state(state)
+
+
 def maker_cancel_all():
     """Cancel every limit order this bot placed (python live.py cancel)."""
     state = load_state()
@@ -957,6 +1142,12 @@ def check():
               f"{MAKER_TTL_MIN:g} min, check every {MAKER_LOOP_MIN:g} min, max {MAX_ORDERS} resting, "
               f"daily loss cap -${LOSS_STOP:g}, highs from {it.START_HOUR}:00, lows from {it.LOW_START_HOUR}:00 local")
         print(cities_line())
+    elif STRATEGY == "ask":
+        print(f"STRATEGY=ask: buy at the asking price (fill or kill), YES or NO when the model is >= {ASK_P:.0%} sure "
+              f"and the ask is {ASK_MIN:.2f}-{ASK_MAX:.2f} (and at least {ASK_EDGE * 100:g} points under the model's chance), "
+              f"up to {ASK_SLIP:.2f} above a thin best ask, check every {MAKER_LOOP_MIN:g} min, "
+              f"daily loss cap -${LOSS_STOP:g}, highs from {it.START_HOUR}:00, lows from {it.LOW_START_HOUR}:00 local")
+        print(cities_line())
     else:
         print("STRATEGY=taker: buy NO at the asking price (old rule)")
     print(f"LIVE={'yes' if LIVE else 'no'}  DAILY_MAX=${DAILY_MAX:.0f}  "
@@ -992,6 +1183,7 @@ def report(days_back=10):
         side = r.get("side", "NO")
         shares, cost = r["shares"], r["cost"]
         kind = ("limit " + side) if r.get("strategy") == "maker" else \
+            ("ask " + side) if r.get("strategy") == "ask" else \
             ("same-day" if r["date"] <= r["ts"][:10] else "day-ahead")
         pnl = None if won is None else (shares * 1.0 - cost if won else -cost)
         tag = "open" if won is None else "WON" if won else "LOST"
@@ -1066,7 +1258,8 @@ def main_loop():
     import signal
 
     maker = STRATEGY == "maker"
-    loop_min = MAKER_LOOP_MIN if maker else w.LOOP_MINUTES
+    ask = STRATEGY == "ask"
+    loop_min = MAKER_LOOP_MIN if (maker or ask) else w.LOOP_MINUTES
     limit_s = int(max(4, min(15, loop_min * 2)) * 60)
     can_cancel = maker and LIVE and bool(ENV.get("POLY_PRIVATE_KEY"))
 
@@ -1101,8 +1294,13 @@ def main_loop():
     signal.signal(signal.SIGALRM, _too_long)
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGHUP, _term)
-    say(f"Strategy: {'limit orders (maker)' if maker else 'buy at the ask (taker)'}, every {loop_min:g} min. "
-        f"Ctrl+C or pkill stops the bot and cancels its resting orders.")
+    name = "limit orders (maker)" if maker else "buy at the asking price (ask)" if ask else "buy at the ask (taker)"
+    say(f"Strategy: {name}, every {loop_min:g} min. Ctrl+C or pkill stops the bot"
+        + (" and cancels its resting orders." if maker else "."))
+    if ask:
+        say(f"Buys YES or NO when the model is >= {ASK_P:.0%} sure and the ask is {ASK_MIN:.2f}-{ASK_MAX:.2f}; "
+            f"highs from {it.START_HOUR}:00, lows from {it.LOW_START_HOUR}:00 local; max {MAX_PER_CITY_DAY} per city/day, "
+            f"${DAILY_MAX:g} a day, daily loss cap -${LOSS_STOP:g}")
     say(cities_line())
     while True:
         start = time.time()
@@ -1111,7 +1309,7 @@ def main_loop():
                 print(datetime.now().strftime("\n=== %Y-%m-%d %H:%M"), flush=True)
                 signal.alarm(limit_s)
                 try:
-                    maker_once() if maker else trade_once()
+                    maker_once() if maker else ask_once() if ask else trade_once()
                 finally:
                     signal.alarm(0)
             except (KeyboardInterrupt, BrokenPipeError):
@@ -1139,7 +1337,7 @@ if __name__ == "__main__":
         maker_cancel_all()
     elif cmd == "once":
         single_instance()
-        maker_once() if STRATEGY == "maker" else trade_once()
+        maker_once() if STRATEGY == "maker" else ask_once() if STRATEGY == "ask" else trade_once()
     else:
         single_instance()
         main_loop()

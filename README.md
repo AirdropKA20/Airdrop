@@ -1,8 +1,10 @@
 # Weather bot (Polymarket)
 
 `live.py` trades Polymarket's daily temperature markets ("Highest temperature
-in Miami on ...", "Lowest temperature in Seoul on ...") with real money, using
-**limit orders** on markets whose day is today. `weather_no.py` is the older
+in Miami on ...", "Lowest temperature in Seoul on ...") with real money, on
+markets whose day is today. By default it uses **limit orders** that wait in
+the order book (`STRATEGY=maker`); `STRATEGY=ask` buys at the asking price
+instead, for more bets (see "More bets" below). `weather_no.py` is the older
 paper-only scanner (no keys, never trades).
 
 ## Live trading (real money): `live.py`
@@ -145,9 +147,10 @@ bias made results worse, so it is not used.
 
 **Things that did not work.** In the replay: NO at 80% (+$1.43 a day at $50),
 prices up to 0.75 or 0.85, bidding 2-3c above the best bid, a round every 2 minutes,
-and 6 resting orders (half the profit). Buying at the asking price was 5-8
-points worse. Every other 0.47-0.65 strategy tested lost money, across 15,455
-closed markets of every kind.
+and 6 resting orders (half the profit). Buying at the asking price over
+0.20-0.85 was 5-8 points worse (inside 0.45-0.65 see "More bets" below). Every
+other 0.47-0.65 strategy tested lost money, across 15,455 closed markets of
+every kind.
 
 **Losses.** At an average price of 0.60 you need 60% wins to break even. Per
 10 fills of 5 shares:
@@ -161,10 +164,78 @@ closed markets of every kind.
 about 4 in 5 should win. The report shows lines marked "limit YES" and
 "limit NO", and whether the model's confidence predicted the results.
 
+### More bets: STRATEGY=ask
+
+The default waits for a seller to hit its bid, so on the 32 most stable
+cities it buys only 4-5 times in 22 days. `STRATEGY=ask` buys at the asking
+price instead (fill or kill, nothing rests in the book), so it buys whenever
+the price is inside the band:
+
+1. Same model and rounds (every 5 minutes). It wants a bucket's YES or NO when
+   the model is at least **75%** sure (`ASK_P`).
+2. It reads the order book and buys 5 shares when the **asking price is
+   0.45-0.65** (`ASK_MIN`, `ASK_MAX`) and at least 5 points under the model's
+   chance (`ASK_EDGE`). If the best ask holds fewer than 5 shares, it pays up
+   to 1c more for the rest (`ASK_SLIP`); if the book is still too thin, nothing
+   is bought and the next round tries again.
+3. Highs from 12:00 local, lows from 09:00, until 23:00. In the replay most
+   buys came in the first two hours after that start. At most 3
+   buckets per city per day; `DAILY_MAX`, `LOSS_STOP` and the STOP file work
+   as before. A bucket that was bought is never bought again.
+4. Made for `CITIES=stable` (the 32 cities above).
+
+```
+STRATEGY=ask
+CITIES=stable
+START_HOUR=12
+LOW_START_HOUR=9
+LOSS_STOP=5
+DAILY_MAX=25
+```
+
+**Test.** The same round-by-round replay (Nov 24 - Dec 15, real prices,
+forecasts made the day before), $23, 5 shares, the 32 stable cities. A buy
+counts only where a real trade bought the same side, at or below the bot's
+price, within 1 to 3 minutes after its round. It pays that trade's price plus
+the weather taker fee (1% x price x (1 - price), about 0.25c a share). A live
+bot also buys asks that nobody else took in that time, and the replay cannot
+see those, so live fills will differ.
+
+| fills counted within | bets a day | won | $ a day | worst day | losing days |
+|---|---|---|---|---|---|
+| 1 minute | 5.2 | 62% | +0.77 | -$6.34 | 10 of 22 |
+| 2 minutes | 4.9 | 53% | -0.87 | -$8.31 | 12 of 22 |
+| 3 minutes | 7.6 | 62% | +1.72 | -$6.19 | 8 of 22 |
+
+With the newest forecasts instead of the day-before ones: +1.70, -0.07 and
++1.79 a day, with 65%, 58% and 62% won.
+
+- **The edge is thin.** The average price paid was 0.57, so you need to win
+  58% to break even. The six replays won 53-65% (60% on average), and made
+  from -$0.87 to +$1.79 a day (+$0.84 on average) just by changing how fills
+  were counted. 22 days cannot tell this from break-even. Paying 1c a share
+  more than the replay did takes off about $0.35 a day.
+- **Per 7 bets of 5 shares at 0.57:** 5 wins about +$5, 4 wins about $0, 3
+  wins about -$5. Losing 3 of 7 is the break-even point, not a profit.
+- Restricting to the stable cities did not change the replay result: all
+  92 markets won 54-64% (+$1.77 a day on average), all but the 9 least
+  predictable 55-62% (+$0.93). The stable list is there to avoid freak
+  losses, not because it earned more in these 22 days.
+- Compare the default: 1.4 fills a day, 87% won, +$2.12 a day over all
+  cities (table above). `ask` makes more bets, each with a much smaller edge.
+- **Judge it after 60 bets** (about 10 days) with `python live.py report`
+  (lines marked "ask YES" and "ask NO"). If fewer than 58% won, switch back to
+  `STRATEGY=maker`.
+
 ### Limits (all in `.env`)
 
 | setting | default | what it does |
 |---|---|---|
+| `STRATEGY` | maker | `maker` (limit orders), `ask` (buy at the asking price), `taker` (old rule) |
+| `ASK_P` | 0.75 | `ask`: how sure the model must be |
+| `ASK_MIN` / `ASK_MAX` | 0.45 / 0.65 | `ask`: band for the asking price |
+| `ASK_EDGE` | 0.05 | `ask`: the model's chance must be this far above the price |
+| `ASK_SLIP` | 0.01 | `ask`: when the best ask is thin, pay up to this much more for the rest |
 | `SHARES` | 0 (= 5) | shares per order (Polymarket's minimum is 5) |
 | `LOSS_STOP` | 10 | **daily loss cap**, explained below |
 | `MAX_ORDERS` | 20 | limit orders resting at the same time |
@@ -175,7 +246,7 @@ about 4 in 5 should win. The report shows lines marked "limit YES" and
 | `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.65 | price band |
 | `START_HOUR` / `LOW_START_HOUR` | 14 / 10 | local hour from which today's highs / lows are traded |
 | `SKIP_CITIES` | (none; 9 in env.example) | never trade these, comma-separated as in the market links (`denver-low,austin-low`) |
-| `CITIES` | (all) | trade only these, e.g. the 32 most stable above |
+| `CITIES` | (all) | trade only these, e.g. `london,miami-low`; the word `stable` stands for the 32 most stable cities above |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
 | `MAKER_TTL_MIN` | 15 | minutes before an order expires |
 | `MAKER_LOOP_MIN` | 5 | minutes between rounds |
