@@ -32,7 +32,7 @@ Every 5 minutes, for each city whose market day is today (local time):
    lowest. The rest of the day comes from the hourly forecast blend, corrected
    by how wrong it is right now, with its uncertainty widened 1.5x. That gives
    every bucket a chance of winning.
-2. It wants a bucket's **YES** when the model is at least **70%** sure, and its
+2. It wants a bucket's **YES** when the model is at least **80%** sure, and its
    **NO** when the model is at least **90%** sure.
 3. It places a **limit buy 1c above the best bid**, only if that price is
    between **0.47 and 0.65**, for **5 shares**. Orders are post-only: they
@@ -54,24 +54,24 @@ have known at that moment:
 
 - An order counts as filled when a real trade of at least 5 shares sold at
   1c below our price, so we would have been first in line.
-- YES needs model >= 70%, NO needs model >= 90%. Lows (from 12:00) are in
-  both rows.
+- NO needs model >= 90%. Lows trade from 12:00 in every row.
 
-| Daily highs traded from | fills | won | return per $ |
+| Rule | fills | won | return per $ (90% range) |
 |---|---|---|---|
-| 09:00 (old rule) | 109 (5 a day) | 62% | +8% (90% range -6% to +21%) |
-| **14:00 (current rule)** | **47 (2 a day)** | **70%**, avg price 0.57 | **+23%** (90% range +4% to +43%) |
+| Highs from 09:00, YES >= 70% (first version) | 109 (5 a day) | 62% | +8% (-6% to +21%) |
+| Highs from 14:00, YES >= 70% | 47 (2 a day) | 70% | +23% (+4% to +43%) |
+| **Highs from 14:00, YES >= 80% (current)** | **25 (1 a day)** | **76%**, avg price 0.58 | **+31%** (+4% to +55%) |
 
-The 14:00 rule made money in both halves (Nov 24 - Dec 7: +20%, Dec 8 - 15:
-+31%), spread over 32 cities. At 5 shares per fill that is about **+$1.40 a
-day**.
+YES >= 80% cut the losing fills from 14 to 6 and the profit from $30 to $23
+(at 5 shares, 22 days): about **+$1 a day**. It was much better in the first
+half (Nov 24 - Dec 7: +44%) than in the second (Dec 8 - 15: +5%).
 
 **Be realistic.** The first test (+20% with highs from 09:00) used archived
 forecasts. For the later hours of the day, those were made after the moment
 of the trade. Without them, morning trades lost money: the rest of the day
 still depends on the forecast, and traders with fresher information fill our
-bids when the model is wrong. The 14:00 start was picked after seeing this
-data, so treat it as likely, not proven. Adding each city's measured forecast
+bids when the model is wrong. The 14:00 start and YES >= 80% were picked
+after seeing this data, so treat them as likely, not proven. Adding each city's measured forecast
 bias to the model was also tested; it made results worse, so it is not used.
 
 **Things that did not work.** Buying the same picks at the asking price was
@@ -85,7 +85,7 @@ wins to break even. Per 10 fills of 5 shares:
 - 6 wins: about +$1.50
 - 5 wins: about -$3.50
 
-**Judge it after about 40 fills** (about 3 weeks) with `python live.py report`. The report
+**Judge it after about 30 fills** (about a month) with `python live.py report`. The report
 shows lines marked "limit YES" and "limit NO", and whether the model's
 confidence predicted the results.
 
@@ -99,7 +99,7 @@ confidence predicted the results.
 | `DAILY_MAX` | 100 (25 in env.example) | $ of fills plus resting orders per day. This is also the most one day's fills can lose. |
 | `MAX_OPEN` | 250 | $ in unsettled positions |
 | `MAX_PER_CITY_DAY` | 3 | buckets per city per day (they tend to lose together) |
-| `MAKER_YES` / `MAKER_NO` | 0.70 / 0.90 | how sure the model must be |
+| `MAKER_YES` / `MAKER_NO` | 0.80 / 0.90 | how sure the model must be |
 | `MAKER_MIN` / `MAKER_MAX` | 0.47 / 0.65 | price band |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
 | `MAKER_TTL_MIN` | 15 | minutes before an order expires |
