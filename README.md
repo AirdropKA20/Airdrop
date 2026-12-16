@@ -81,11 +81,36 @@ settings, with `DAILY_MAX` equal to the balance:
   daily loss cap) and had worse days (down to -$3.30). Bids at 0.65-0.75 won
   only 70% of the time and lost money. With $100 or more, 0.75 made more
   (+$4.51 a day at $100, +$5.28 at $200), but with days down to -$5 to -$9.
-- With 5 shares, $23 is enough: $50 made the same. To earn more, raise
-  `SHARES` as the balance grows. Bigger orders help less and less, because
-  sellers trade only a few shares at a time, so a big order fills only partly.
-- No setting made $6 a day. If every order had always sat exactly 1c above
-  each trade (the best case), the numbers are about 5-20% higher.
+- With 5 shares, $23 is enough: $50 with 5 shares made the same. To earn
+  more, raise `SHARES` as the balance grows (table below). Bigger orders help
+  less and less, because sellers trade only a few shares at a time, so a big
+  order fills only partly.
+- **Why not $5 a day.** More money helps only up to a point. Replay with the
+  default rules (9 cities skipped), `SHARES` grown with the balance,
+  `DAILY_MAX` equal to the balance:
+
+  | balance | `SHARES` | $ a day (forecasts a day earlier / newest forecasts) | worst day |
+  |---|---|---|---|
+  | $23 | 5 | +1.88 / +1.88 | -$0.60 |
+  | $50 | 10 | +2.71 / +3.12 | -$1.08 |
+  | $100 | 15 | +3.30 / +3.98 | -$0.56 |
+  | $200 | 30 | +3.94 / +4.86 | -$1.02 |
+  | $400 | 40 | +3.94 / +5.03 | -$6.02 |
+  | $800 | 60 | +3.52 / +4.95 | -$18.43 |
+
+  Past 40 shares the profit stops growing and bad days get deeper. $5 a day
+  showed up only with a top price of 0.75 (`MAKER_MAX`) and $200 or more:
+  +$5.01 a day at $200 with 20 shares and +$5.87 at $400 with 40 shares
+  (+$4.42 and +$3.37 with the newest forecasts), with days down to -$15 and
+  -$30. At $23, bigger orders did not help (10 shares: +$1.88 a day; 15 shares
+  had a -$9.30 day): the balance can fund only a few orders at once.
+- Other ways looked at, none of which gave more: buying every bucket of an
+  event (YES or NO) when the prices add up wrong (135 live events: the best
+  basket lost 0.9c per $1, so no risk-free profit), and buying near-certain
+  outcomes at 0.90-0.995 (taking the ask: 0.1-0.7 buys a day, about +$0.05 a
+  day; bidding there lost money).
+- If every order had always sat exactly 1c above each trade (the best case),
+  the numbers are about 5-20% higher.
 
 ### Which cities
 
