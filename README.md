@@ -395,6 +395,7 @@ usually fail the filter.
 | real BTC prices (863 five-minute windows, 960 fifteen-minute windows with real trades): buy when the model sees >= 3c edge | **Loses.** 5m: -1.2 to -2.4c a share, 15m: -2.6 to -3.7c, after fees. |
 | do the indicators add anything to the market's own price? (slope: 0 = nothing, +1 = the market ignores them) | 5m +0.09 +- 0.59, 15m -0.44 +- 0.49: no sign of it. The plain model is worse than the market (-0.16 and -0.45 +- 0.11). |
 | buying BTC at any real price from 0.25 to 0.75 | 5m: -0.5 to -1.6c a share, 15m: -0.4 to -1.3c (fee + spread); no price or time-left bucket was clearly positive. 1-hour: -0.6 to +0.3c (zero). |
+| recorded Polymarket quotes (5 coins, 40 minutes) vs the plain model, 5-minute windows: typical gap between market price and model | 5.3c with the exchange price of that second, 6.5c with a 2-second-old price, 7.5c at 4 s, 9.8c at 10 s. The tape on a phone runs 0-4 s behind, so most "edges" the bot sees are old prices. |
 | Up + Down asking prices adding to less than $1 (risk-free) | never, in 300 snapshots x 5 coins x 2 window lengths |
 | spreads (median) | BTC, ETH, SOL 1c; XRP 1-2c; HYPE 2-6c and thin; 1-hour 6-8c |
 
@@ -402,9 +403,10 @@ So the indicators carry a small real signal against a naive model, but
 Polymarket's prices already contain it, and the fee plus spread cost 1-2c a
 share. ETH, SOL, XRP and HYPE could not be tested on real prices: Polymarket
 deletes the price history of closed up/down markets. That is what watch mode
-is for. Replays of "what the bot would have earned" would have been wrong anyway:
-a phone sees prices seconds after the exchange does, and moves of a few
-seconds shift a 5-minute market by several cents.
+is for. A replay of "what the bot would have earned" would have been wrong anyway: a
+phone sees prices seconds after the exchange does, and a few seconds shift a
+5-minute market by several cents (table above). The bot uses the newest trade
+it can see as the current price, and `report` shows how old that price was.
 
 ### How to find out if it works on your phone
 

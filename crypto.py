@@ -16,6 +16,7 @@ What it does, once a minute, for each coin:
      fair value gaps and liquidity sweeps on 1/5/15-minute bars - all in "1-minute sigma" units.
   3. Where a 5-minute window is 0-1 minutes old, or a 15-minute window 0-3 minutes old, the fitted model
      (crypto_model.json) turns price distance + indicators into P(price at the end >= price at the start).
+     The current price is the newest trade seen (FRESH_PRICE): stale prices make a model look wrong.
   4. Compares that with the real asking price, minus Polymarket's taker fee, and applies the filters below.
 Polymarket resolves from Chainlink's 60-second average price; Coinbase's OHLC4 candle is the stand-in.
 
@@ -68,6 +69,8 @@ CLOB = "https://clob.polymarket.com"
 WARM_MIN = 3000      # candles to warm the indicators up with (the day's VWAP and yesterday's high/low need ~2 days)
 REWARM_MIN = 10      # Coinbase's candle service is only trustworthy for candles older than this; newer ones come from trades
 READY_N = 300        # the model was fitted on rows with at least this much history
+FRESH_PRICE = True   # "current price" = the newest trade seen (a few seconds after the minute), not the candle's close:
+                     # on recorded quotes each second of stale price adds noise between model and market (5m: rms 5.3c fresh, 7.5c at 4 s)
 
 
 # ----------------------------------------------------------------------------- settings
@@ -252,6 +255,8 @@ class Feed:
     def __init__(self, coins):
         self.eng = {c: cf.Engine() for c in coins}
         self.tw = {c: {} for c in coins}      # minute start -> OHLC4 (the stand-in for Chainlink's 60 s average)
+        self.last_trade = {c: None for c in coins}   # time and price of the newest trade seen (how far behind the tape is)
+        self.last_px = {c: None for c in coins}
 
     def commit(self, coin, cd):
         t, o, h, l, c, v = cd
@@ -288,7 +293,10 @@ class Feed:
         if e.n == 0 or e.t < T - (REWARM_MIN + 1) * 60:
             self.warm(coin, T)
         since = e.t + 60
-        cds = build_candles(tape(coin, since, deadline), since, T - 60, e.c)
+        tr = tape(coin, since, deadline)
+        self.last_trade[coin] = tr[-1][0] if tr else None
+        self.last_px[coin] = tr[-1][2] if tr else None
+        cds = build_candles(tr, since, T - 60, e.c)
         tent = None
         for cd in cds:
             if cd[0] <= T - 120:
@@ -528,7 +536,8 @@ class Bot:
         f, sg = tmp.features()
         tw = dict(self.feed.tw[coin])
         tw[int(tent[0])] = (tent[1] + tent[2] + tent[3] + tent[4]) / 4.0
-        return dict(f=f, sg=sg, c=tent[4], tw=tw)
+        lt, px = self.feed.last_trade[coin], self.feed.last_px[coin]
+        return dict(f=f, sg=sg, c=px if (FRESH_PRICE and px) else tent[4], tw=tw, lag=None if lt is None else max(0.0, now() - lt))
 
     def round(self, T, trade=True):
         """One decision minute. Returns the logged rows."""
@@ -567,7 +576,7 @@ class Bot:
             up, dn = bk.get(mi["up"]), bk.get(mi["dn"])
             ev = evaluate(pu, up, dn, mi["rate"], self.cfg, mi["min_size"], mi["accepting"])
             rows.append(dict(ts=T, slug=slug, coin=coin, tf=tf, off=off, start=s0, S=r5(sn["c"]), ref=r5(ref), z=r5(z),
-                             sg=r5(sn["sg"] * 1e4), q=r5(q), p=r5(p), up=up, dn=dn, rate=mi["rate"], act=ev["act"],
+                             sg=r5(sn["sg"] * 1e4), lag=r5(sn["lag"]), q=r5(q), p=r5(p), up=up, dn=dn, rate=mi["rate"], act=ev["act"],
                              why=ev["why"], edge=ev["edge"], side=ev.get("side"), cand=ev["act"] != "skip",
                              live=bool(trade and self.cfg.live),
                              why_x=self.model.why(tf, off, x) if ev["act"] != "skip" else None))
@@ -752,6 +761,9 @@ def report(cfg, days=None):
     done = [r for r in rows if r["slug"] in outc]
     print(f"{len(rows)} decision points logged ({iso(rows[0]['ts'])[:16]} .. {iso(rows[-1]['ts'])[:16]} UTC), "
           f"{len({r['slug'] for r in rows})} windows, {len({r['slug'] for r in done})} settled.")
+    lags = sorted(r["lag"] for r in rows if r.get("lag") is not None)
+    if lags:
+        print(f"Price data was {lags[len(lags) // 2]:.1f} s old at the median decision ({lags[int(len(lags) * 0.9)]:.1f} s at the 90th percentile).")
     if not done:
         print("Nothing has settled yet (a window settles a few minutes after it ends). Try again later.")
     else:
