@@ -17,20 +17,24 @@ What it does, once a minute, for each coin:
   3. Where a 5-minute window is 0-1 minutes old, or a 15-minute window 0-3 minutes old, the fitted model
      (crypto_model.json) turns price distance + indicators into P(price at the end >= price at the start).
      The current price is the newest trade seen (FRESH_PRICE): stale prices make a model look wrong.
-  4. Compares that with the real asking price, minus Polymarket's taker fee, and applies the filters below.
+  4. Takes the market's own mid price and moves it by CRYPTO_SHRINK of what the indicators changed (rule 'adjust';
+     the model's own price level is not traded, because the market's price is fresher than a phone can be).
+     Compares that with the real asking price, minus Polymarket's taker fee, and applies the filters below.
 Polymarket resolves from Chainlink's 60-second average price; Coinbase's OHLC4 candle is the stand-in.
 
 Settings (.env, all optional):
     CRYPTO_LIVE=no          yes = real fill-or-kill orders at the asking price
+    CRYPTO_LIVE_TFS=5       live orders only on these window lengths (15 is logged and scored, not traded, until report says so)
     CRYPTO_COINS=btc,eth,sol,xrp,hype
-    CRYPTO_TFS=5,15         minutes (Polymarket has no 10-minute market; 1 hour had no signal and wide spreads)
+    CRYPTO_TFS=5,15         minutes watched (Polymarket has no 10-minute market; 1 hour had no signal and wide spreads)
+    CRYPTO_RULE=adjust      adjust = market price + the indicators' correction; model = the model's own price (first version)
     CRYPTO_SHARES=5         shares per bet (Polymarket's minimum is 5)
-    CRYPTO_EDGE=0.05        model chance minus ask minus fee must be at least this
+    CRYPTO_EDGE=0.02        chance minus ask minus fee must be at least this (0.05 when CRYPTO_RULE=model)
     CRYPTO_SHRINK=0.7       share of the indicators' correction that is used (the walk-forward slope was 0.6-0.9)
     CRYPTO_MAX_SPREAD=0.03  skip books whose spread is wider
     CRYPTO_ASK_MIN=0.25     only buy asks inside this band
     CRYPTO_ASK_MAX=0.75
-    CRYPTO_MAX_GAP=0.12     skip when the model and the market mid differ by more than this (the model is wrong then)
+    CRYPTO_MAX_GAP=0.12     skip when the base model and the market mid differ by more than this (something is off)
     CRYPTO_DAILY_MAX=6      live: bets per UTC day
     CRYPTO_LOSS_STOP=3      live: stop for the day when settled bets are down this many dollars
     CRYPTO_MAX_OPEN=3       live: bets whose window has not settled yet
@@ -88,11 +92,14 @@ def load_env():
 
 def make_cfg(env):
     f = lambda k, d: float(env.get(k, d))
+    rule = "model" if str(env.get("CRYPTO_RULE", "adjust")).strip().lower() == "model" else "adjust"
     return SimpleNamespace(
+        rule=rule,
         live=str(env.get("CRYPTO_LIVE", "no")).lower() in ("yes", "y", "true", "1"),
         coins=[c.strip().lower() for c in str(env.get("CRYPTO_COINS", "btc,eth,sol,xrp,hype")).split(",") if c.strip()],
         tfs=[int(x) for x in str(env.get("CRYPTO_TFS", "5,15")).split(",") if x.strip()],
-        shares=int(f("CRYPTO_SHARES", 5)), min_edge=f("CRYPTO_EDGE", 0.05), shrink=f("CRYPTO_SHRINK", 0.7),
+        live_tfs=[int(x) for x in str(env.get("CRYPTO_LIVE_TFS", "5")).split(",") if x.strip()],
+        shares=int(f("CRYPTO_SHARES", 5)), min_edge=f("CRYPTO_EDGE", 0.02 if rule == "adjust" else 0.05), shrink=f("CRYPTO_SHRINK", 0.7),
         max_spread=f("CRYPTO_MAX_SPREAD", 0.03), ask_min=f("CRYPTO_ASK_MIN", 0.25), ask_max=f("CRYPTO_ASK_MAX", 0.75),
         max_gap=f("CRYPTO_MAX_GAP", 0.12), daily_max=int(f("CRYPTO_DAILY_MAX", 6)), loss_stop=f("CRYPTO_LOSS_STOP", 3),
         max_open=int(f("CRYPTO_MAX_OPEN", 3)), per_round=int(f("CRYPTO_PER_ROUND", 1)), delay=f("CRYPTO_DELAY", 3))
@@ -416,8 +423,29 @@ def outcomes(slugs, path=None):
 
 
 # ----------------------------------------------------------------------------- the rule
-def evaluate(pu, up, dn, rate, cfg, min_size=5.0, accepting=True):
+def mid_of(up, dn):
+    """The market's chance of Up: the Up token's mid price, averaged with 1 - the Down token's mid (None without a book)."""
+    mids = []
+    if up and up[0] is not None and up[2] is not None:
+        mids.append((up[0] + up[2]) / 2)
+    if dn and dn[0] is not None and dn[2] is not None:
+        mids.append(1.0 - (dn[0] + dn[2]) / 2)
+    return sum(mids) / len(mids) if mids else None
+
+
+def chance(q, p, mid, cfg):
+    """Our chance that Up wins.
+    rule 'adjust' (default): the MARKET's own price plus only what the indicators changed (shrunk, in logit space).
+        The model's price level is not used, so a price that is a few seconds old cannot fake an edge.
+    rule 'model': the baseline model's level plus what the indicators changed (the first version of this bot)."""
+    if cfg.rule == "adjust" and mid is not None:
+        return sig(logit(min(max(mid, 0.02), 0.98)) + cfg.shrink * (logit(p) - logit(q)))
+    return used_p(q, p, cfg.shrink)
+
+
+def evaluate(pu, up, dn, rate, cfg, min_size=5.0, accepting=True, q=None):
     """Pure decision rule. pu: our chance that Up wins. up/dn: [bid, bid size, ask, ask size] of each token.
+    q: baseline chance, when given the 'far from the market' check uses it instead of pu.
     Returns dict(act 'buy-up'/'buy-dn'/'skip', why, edge, ...). Edge = chance - ask - taker fee, per share."""
     best = None
     for side, p_s, bk in (("up", pu, up), ("dn", 1.0 - pu, dn)):
@@ -428,10 +456,8 @@ def evaluate(pu, up, dn, rate, cfg, min_size=5.0, accepting=True):
             best = dict(side=side, p=p_s, bid=bk[0], ask=bk[2], asz=bk[3], edge=e)
     if best is None:
         return dict(act="skip", why="no book", edge=None)
-    mids = [(b[0] + b[2]) / 2 for b in (up,) if b and b[0] is not None and b[2] is not None]
-    if dn and dn[0] is not None and dn[2] is not None:
-        mids.append(1.0 - (dn[0] + dn[2]) / 2)
-    mid = sum(mids) / len(mids) if mids else None
+    mid = mid_of(up, dn)
+    ref = pu if q is None else q
     spread = best["ask"] - best["bid"] if best["bid"] is not None else 1.0
     need = max(cfg.shares, math.ceil(min_size))
     if not accepting:
@@ -444,12 +470,21 @@ def evaluate(pu, up, dn, rate, cfg, min_size=5.0, accepting=True):
         why = f"only {best['asz']:g} shares at the ask"
     elif best["edge"] < cfg.min_edge:
         why = "edge too small"
-    elif mid is not None and abs(pu - mid) > cfg.max_gap:
-        why = f"model {pu:.2f} far from market {mid:.2f}"
+    elif mid is not None and abs(ref - mid) > cfg.max_gap:
+        why = f"model {ref:.2f} far from market {mid:.2f}"
     else:
         why = ""
     return dict(act="skip" if why else "buy-" + best["side"], why=why, edge=round(best["edge"], 4), side=best["side"],
                 ask=best["ask"], p_side=round(best["p"], 4), mid=None if mid is None else round(mid, 4))
+
+
+def decide(q, p, up, dn, rate, cfg, min_size=5.0, accepting=True):
+    """The whole rule from the model outputs (q baseline, p with indicators) and the two books. Used by the bot and by `report`."""
+    mid = mid_of(up, dn)
+    pu = chance(q, p, mid, cfg)
+    ev = evaluate(pu, up, dn, rate, cfg, min_size, accepting, q=q if cfg.rule == "adjust" else None)
+    ev["pu"] = round(pu, 4)
+    return ev
 
 
 def fill_of(resp, size, limit):
@@ -572,11 +607,11 @@ class Bot:
             tau = max(tf - off - 2.0 / 3.0, 1.0 / 3.0)
             z = math.log(sn["c"] / ref) / (sn["sg"] * math.sqrt(tau))
             q, p, x = self.model.p(tf, off, z, sn["f"])
-            pu = used_p(q, p, self.cfg.shrink)
             up, dn = bk.get(mi["up"]), bk.get(mi["dn"])
-            ev = evaluate(pu, up, dn, mi["rate"], self.cfg, mi["min_size"], mi["accepting"])
+            ev = decide(q, p, up, dn, mi["rate"], self.cfg, mi["min_size"], mi["accepting"])
             rows.append(dict(ts=T, slug=slug, coin=coin, tf=tf, off=off, start=s0, S=r5(sn["c"]), ref=r5(ref), z=r5(z),
-                             sg=r5(sn["sg"] * 1e4), lag=r5(sn["lag"]), q=r5(q), p=r5(p), up=up, dn=dn, rate=mi["rate"], act=ev["act"],
+                             sg=r5(sn["sg"] * 1e4), lag=r5(sn["lag"]), q=r5(q), p=r5(p), up=up, dn=dn, rate=mi["rate"], mid=ev.get("mid"),
+                             pu=ev.get("pu"), act=ev["act"],
                              why=ev["why"], edge=ev["edge"], side=ev.get("side"), cand=ev["act"] != "skip",
                              live=bool(trade and self.cfg.live),
                              why_x=self.model.why(tf, off, x) if ev["act"] != "skip" else None))
@@ -593,8 +628,9 @@ class Bot:
         k = r["up"] if r["side"] == "up" else r["dn"]
         tag = r.get("status") or (f"blocked: {r['why']}" if r["act"] == "skip" else "LIVE" if r["live"] else "watch")
         why = ", ".join(f"{n} {v:+.2f}" for n, v in (r.get("why_x") or []))
+        mk = f"market {r['mid']:.2f}, " if r.get("mid") is not None else ""
         print(f"{time.strftime('%H:%M', time.gmtime(r['ts']))} {r['coin']} {r['tf']}m+{r['off']} {r['side'].upper()} ask {k[2]:.2f} "
-              f"edge {r['edge']:+.3f} (base {r['q']:.2f}, indicators {r['p']:.2f}) [{tag}] {why}", flush=True)
+              f"edge {r['edge']:+.3f} ({mk}base {r['q']:.2f}, indicators {r['p']:.2f}) [{tag}] {why}", flush=True)
 
     # --- live orders
     def blocked(self, r, led, outc, T):
@@ -629,6 +665,7 @@ class Bot:
         placed = 0
         for r in sorted((r for r in rows if r["act"].startswith("buy")), key=lambda r: -r["edge"]):
             why = "" if placed < c.per_round else "one new bet per minute"
+            why = why or ("" if r["tf"] in c.live_tfs else f"{r['tf']}-minute windows are watch-only (CRYPTO_LIVE_TFS)")
             why = why or self.blocked(r, led, outc, T)
             if why:
                 r["act"], r["why"] = "skip", why
@@ -732,7 +769,7 @@ def paper_trades(rows, outc, cfg):
     for r in sorted(rows, key=lambda r: r["ts"]):
         if r["slug"] in seen or r["slug"] not in outc or r.get("up") is None:
             continue
-        ev = evaluate(used_p(r["q"], r["p"], cfg.shrink), r["up"], r["dn"], r["rate"], cfg)
+        ev = decide(r["q"], r["p"], r["up"], r["dn"], r["rate"], cfg)
         if ev["act"] == "skip":
             continue
         seen.add(r["slug"])
@@ -742,12 +779,22 @@ def paper_trades(rows, outc, cfg):
     return out
 
 
-def mean_se(v):
+def mean_se(v, groups=None):
+    """(mean, standard error). With `groups`, bets of the same group (here: the same 15 minutes, when all coins move
+    together) count as one, which is the honest error bar."""
     n = len(v)
     if n < 2:
         return (v[0] if v else 0.0), float("nan")
     m = sum(v) / n
-    return m, math.sqrt(sum((x - m) ** 2 for x in v) / (n - 1) / n)
+    if groups is None:
+        return m, math.sqrt(sum((x - m) ** 2 for x in v) / (n - 1) / n)
+    S = {}
+    for x, g in zip(v, groups):
+        S[g] = S.get(g, 0.0) + (x - m)
+    G = len(S)
+    if G < 2:
+        return m, float("nan")
+    return m, math.sqrt(G / (G - 1.0) * sum(t * t for t in S.values())) / n
 
 
 def report(cfg, days=None):
@@ -771,9 +818,12 @@ def report(cfg, days=None):
         print("\nA) Do the indicators add anything on top of the real price?")
         print("   Logistic regression of the real result on the market's mid price plus two signals. 0 = nothing")
         print("   beyond the price, +1 = the market ignores it. +-2*se is the noise level. Needs hundreds of windows.")
+        print("   (error bars treat each quarter-hour as one observation, because all coins move together)")
         print(f"   {'':9s}{'rows':>6s}{'windows':>9s}   {'plain-model vs market':>22s}   {'indicators on top':>20s}")
-        for name, sel in (("5-minute", lambda r: r["tf"] == 5), ("15-minute", lambda r: r["tf"] == 15), ("all", lambda r: True)):
-            X, y, off, grp = [], [], [], []
+        sels = [("5-minute", lambda r: r["tf"] == 5), ("15-minute", lambda r: r["tf"] == 15), ("all", lambda r: True)]
+        sels += [(c, (lambda r, c=c: r["coin"] == c)) for c in cfg.coins]
+        for name, sel in sels:
+            X, y, off, grp, wins = [], [], [], [], set()
             for r in done:
                 if not sel(r) or r["up"][0] is None or r["up"][2] is None or r["up"][2] - r["up"][0] > 0.05:
                     continue
@@ -783,23 +833,29 @@ def report(cfg, days=None):
                 X.append([1.0, logit(r["q"]) - logit(mid), logit(r["p"]) - logit(r["q"])])
                 y.append(float(outc[r["slug"]]))
                 off.append(logit(mid))
-                grp.append(r["slug"])
+                grp.append(r["start"] // 900)          # coins and neighbouring windows move together: one cluster per 15 minutes
+                wins.add(r["slug"])
             if len(set(grp)) < 40:
-                print(f"   {name:9s}{len(y):6d}{len(set(grp)):9d}   not enough settled windows yet (need 40+)")
+                print(f"   {name:9s}{len(y):6d}{len(wins):9d}   not enough settled windows yet (need 40+ quarter-hours)")
                 continue
             b, se = offset_logit(X, y, off, grp)
-            print(f"   {name:9s}{len(y):6d}{len(set(grp)):9d}   {b[1]:+8.2f} +- {se[1]:4.2f}          {b[2]:+8.2f} +- {se[2]:4.2f}")
+            print(f"   {name:9s}{len(y):6d}{len(wins):9d}   {b[1]:+8.2f} +- {se[1]:4.2f}          {b[2]:+8.2f} +- {se[2]:4.2f}")
         # B) paper trades
-        print(f"\nB) Paper trades with today's rule: edge >= {cfg.min_edge * 100:g}c, spread <= {cfg.max_spread * 100:g}c, "
-              f"ask {cfg.ask_min:.2f}-{cfg.ask_max:.2f}, model within {cfg.max_gap * 100:g}c of the market, shrink {cfg.shrink:g},")
-        print(f"   one bet per window at the logged asking price, {cfg.shares} shares, taker fee included.")
+        if cfg.rule == "adjust":
+            rule_txt = f"the market's price plus the indicators' correction x{cfg.shrink:g}"
+        else:
+            rule_txt = f"the model's own price (indicator correction x{cfg.shrink:g})"
+        print(f"\nB) Paper trades, rule '{cfg.rule}': {rule_txt}; buy when chance - ask - fee >= {cfg.min_edge * 100:g}c,")
+        print(f"   spread <= {cfg.max_spread * 100:g}c, ask {cfg.ask_min:.2f}-{cfg.ask_max:.2f}, baseline within {cfg.max_gap * 100:g}c of the market. "
+              f"One bet per window (the first decision minute that qualifies)")
+        print(f"   at the logged asking price, {cfg.shares} shares, taker fee included.")
         trades = paper_trades(done, outc, cfg)
         if not trades:
             print("   no qualifying decision has settled yet")
         else:
             def line(name, t):
                 ev = [(1.0 if w else 0.0) - a - f for _, _, a, f, w in t]
-                m, se = mean_se(ev)
+                m, se = mean_se(ev, [x[0]["start"] // 900 for x in t])
                 print(f"   {name:12s} bets {len(t):4d}  win {100 * sum(w for *_, w in t) / len(t):3.0f}%  avg ask {sum(a for _, _, a, _, _ in t) / len(t):.2f}  "
                       f"EV/share {m * 100:+5.1f}c +- {se * 100:4.1f}  P&L at {cfg.shares} sh {m * len(t) * cfg.shares:+8.2f}$")
             for coin in cfg.coins:
@@ -810,13 +866,23 @@ def report(cfg, days=None):
                 t = [x for x in trades if x[0]["tf"] == tf]
                 if t:
                     line(f"all {tf}-min", t)
+            for tf in cfg.tfs:
+                for off in sorted({x[0]["off"] for x in trades if x[0]["tf"] == tf}):
+                    line(f"{tf}m+{off}", [x for x in trades if x[0]["tf"] == tf and x[0]["off"] == off])
             line("ALL", trades)
-            print("   Same rule at other edge thresholds (all coins):")
-            for th in (0.03, 0.05, 0.08, 0.12):
-                c2 = SimpleNamespace(**{**vars(cfg), "min_edge": th})
-                t = paper_trades(done, outc, c2)
-                if t:
-                    line(f"edge>={th * 100:g}c", t)
+            if len(trades) >= 20:
+                ordered = sorted(trades, key=lambda x: x[0]["start"])
+                k = int(len(ordered) * 0.6)
+                line("first 60%", ordered[:k])
+                line("last 40%", ordered[k:])
+            for rule, ths in (("adjust", (0.01, 0.02, 0.03, 0.05)), ("model", (0.03, 0.05, 0.08, 0.12))):
+                print(f"   Rule '{rule}' at other edge thresholds (all coins):")
+                for th in ths:
+                    c2 = SimpleNamespace(**{**vars(cfg), "rule": rule, "min_edge": th})
+                    t = paper_trades(done, outc, c2)
+                    if t:
+                        line(f"edge>={th * 100:g}c", t)
+            print("   Trust a line only with 300+ bets, EV above 2 x '+-', and the same sign in 'first 60%' and 'last 40%'.")
     # C) real orders
     led = [x for x in read_jsonl(LEDGER) if x.get("status") == "filled"]
     if led:
@@ -869,7 +935,8 @@ def single_instance():
 
 
 def banner(cfg):
-    return (f"{'LIVE: real orders' if cfg.live else 'WATCH mode: no orders'} | coins {','.join(cfg.coins)} | windows {','.join(map(str, cfg.tfs))} min | "
+    live = f"LIVE: real orders on {','.join(map(str, cfg.live_tfs))}-min windows" if cfg.live else "WATCH mode: no orders"
+    return (f"{live} | coins {','.join(cfg.coins)} | windows {','.join(map(str, cfg.tfs))} min | rule '{cfg.rule}' | "
             f"edge >= {cfg.min_edge * 100:g}c, spread <= {cfg.max_spread * 100:g}c, ask {cfg.ask_min:.2f}-{cfg.ask_max:.2f}, {cfg.shares} shares")
 
 
@@ -913,12 +980,14 @@ def check(cfg):
         time.sleep(1)
     time.sleep(max(0.0, T + cfg.delay - now()))
     rows = bot.round(T, trade=False)
-    print(f"\nDecision minute {iso(T)[11:16]} UTC (nothing was ordered). Chances are for 'Up'; model = base + indicators:")
-    print(f"  {'coin':5s}{'win':>5s}{'off':>4s}{'price':>11s}{'z':>7s}{'base':>6s}{'model':>6s}{'Up bid/ask':>12s}{'Dn bid/ask':>12s}  verdict")
+    print(f"\nDecision minute {iso(T)[11:16]} UTC (nothing was ordered). Chances are for 'Up'; base = plain price-distance model,")
+    print("model = base + indicators, mkt = what the order books say, ours = mkt + the indicators' correction (the rule's chance):")
+    print(f"  {'coin':5s}{'win':>5s}{'off':>4s}{'price':>11s}{'z':>7s}{'base':>6s}{'model':>6s}{'mkt':>6s}{'ours':>6s}{'Up bid/ask':>12s}{'Dn bid/ask':>12s}  verdict")
     f2 = lambda b: "-" if b is None or b[0] is None or b[2] is None else f"{b[0]:.2f}/{b[2]:.2f}"
+    f1 = lambda v: "-" if v is None else f"{v:.2f}"
     for r in rows:
-        print(f"  {r['coin']:5s}{r['tf']:>4d}m{r['off']:>3d}{r['S']:>11g}{r['z']:>+7.2f}{r['q']:>6.2f}{r['p']:>6.2f}{f2(r['up']):>12s}{f2(r['dn']):>12s}  "
-              f"{r['act'] if r['act'] != 'skip' else r['why']}" + (f" edge {r['edge']:+.3f}" if r["act"] != "skip" else ""))
+        print(f"  {r['coin']:5s}{r['tf']:>4d}m{r['off']:>3d}{r['S']:>11g}{r['z']:>+7.2f}{r['q']:>6.2f}{r['p']:>6.2f}{f1(r.get('mid')):>6s}{f1(r.get('pu')):>6s}"
+              f"{f2(r['up']):>12s}{f2(r['dn']):>12s}  {r['act'] if r['act'] != 'skip' else r['why']}" + (f" edge {r['edge']:+.3f}" if r["act"] != "skip" else ""))
     if not rows:
         print("  (no market data - are polymarket.com / coinbase reachable?)")
 

@@ -356,7 +356,7 @@ day (Coinbase's trade tape). `crypto_fit.py` rebuilds the model (needs numpy and
 150 days of candles; not for the phone). Real orders need `CRYPTO_LIVE=yes`;
 the weather bot's `LIVE=` setting does not affect it.
 
-**Read this before going live: no profit has been shown.** Details below.
+**Read this before going live: no profit has been shown.** In every real-price test the indicators were at best a hair above zero and the sample was one coin (BTC). Details below.
 
 ### The setup
 
@@ -377,14 +377,24 @@ look alike):
 Where a 5-minute window is 0-1 minutes old, or a 15-minute window 0-3 minutes old,
 a ridge logistic regression (fitted per window length and minute, on 149 days
 of five coins) turns "how far is the price from the start price, in units of
-the move still to come" plus those indicators into P(Up). The first part alone
-is a plain digital-option model; the indicators only correct it. The bot buys
-the side whose chance minus asking price minus fee is at least `CRYPTO_EDGE`
-(5c), when the book is tight (spread <= 3c), the ask is 0.25-0.75, the model is
-within 12c of the market, and the ask holds 5 shares. Each decision prints the
-three indicators that moved the model most. The 1-hour windows are left out
-(no signal, and spreads of 6-8c); HYPE and XRP are logged but their spreads
-usually fail the filter.
+the move still to come" plus those indicators into P(Up) ("model"). The first
+part alone is a plain digital-option model ("base"); the indicators only correct it.
+
+**The bot does not trade the model's price level**, because Polymarket's price
+is fresher than anything a phone can see (table below). It trades only the
+*correction*: chance = the market's own mid price, moved by `CRYPTO_SHRINK`
+(0.7) of what the indicators changed (in logit space). Stale prices cancel out
+of that difference, because base and model use the same price. The bot buys the
+side whose chance minus asking price minus fee is at least `CRYPTO_EDGE` (2c),
+when the book is tight (spread <= 3c), the ask is 0.25-0.75, the base model is
+within 12c of the market (else something is off) and the ask holds 5 shares.
+That needs a correction of about 4c for BTC (5% fee) and 3c for the other coins.
+`CRYPTO_RULE=model` is the first version (trade the model's own price, edge 5c);
+`report` scores both rules on the same log. Each decision prints the three
+indicators that moved the model most. Real orders are limited to 5-minute
+windows (`CRYPTO_LIVE_TFS=5`) until the 15-minute lines in `report` prove
+themselves; watch mode logs both. The 1-hour windows are left out (no signal,
+spreads of 6-8c); HYPE and XRP are logged but their spreads usually fail the filter.
 
 ### What the tests say
 
@@ -395,6 +405,9 @@ usually fail the filter.
 | real BTC prices (863 five-minute windows, 960 fifteen-minute windows with real trades): buy when the model sees >= 3c edge | **Loses.** 5m: -1.2 to -2.4c a share, 15m: -2.6 to -3.7c, after fees. |
 | do the indicators add anything to the market's own price? (slope: 0 = nothing, +1 = the market ignores them) | 5m +0.09 +- 0.59, 15m -0.44 +- 0.49: no sign of it. The plain model is worse than the market (-0.16 and -0.45 +- 0.11). |
 | buying BTC at any real price from 0.25 to 0.75 | 5m: -0.5 to -1.6c a share, 15m: -0.4 to -1.3c (fee + spread); no price or time-left bucket was clearly positive. 1-hour: -0.6 to +0.3c (zero). |
+| the "agreement filter" on real BTC prints: trade only when the market sits within 2-3c of the plain model | Looked good (+3 to +8c a share, 5-minute) **but the same filter with the indicators switched off scored the same.** The gain came from entry prints that were cheap a few seconds before the price moved (look-ahead), not from the indicators. Not used. |
+| the final rule (market price + indicator correction) on real BTC prints, first print after the decision, no look-ahead; bet with the correction vs the opposite side at the same threshold | 5-minute: with it +1 to +5c a share, against it -4 to -7c (about 1.3 se, weak evidence it helps). 15-minute: with it -4 to -5c, against it +2c (about 2 se the wrong way). Hence 15-minute is watch-only. |
+| best case, synthetic (the market quotes the plain model +- half the spread; 90 days out of sample; 5-minute, edge >= 2c) | ETH 26 bets/day +6.4c a share, SOL 24/day +3.1c, XRP 15/day +5.3c, BTC 10/day +5.1c, HYPE none (spread). Real prices are better than the plain model, so read this as an upper bound, not a forecast. |
 | recorded Polymarket quotes (5 coins, 40 minutes) vs the plain model, 5-minute windows: typical gap between market price and model | 5.3c with the exchange price of that second, 6.5c with a 2-second-old price, 7.5c at 4 s, 9.8c at 10 s. The tape on a phone runs 0-4 s behind, so most "edges" the bot sees are old prices. |
 | Up + Down asking prices adding to less than $1 (risk-free) | never, in 300 snapshots x 5 coins x 2 window lengths |
 | spreads (median) | BTC, ETH, SOL 1c; XRP 1-2c; HYPE 2-6c and thin; 1-hour 6-8c |
@@ -413,14 +426,20 @@ it can see as the current price, and `report` shows how old that price was.
 1. `python crypto.py` for 3 days or more (a second Termux session; the weather
    bot can keep running). `termux-wake-lock` keeps the phone awake.
 2. `python crypto.py report` shows two things:
-   - **A. do the indicators add anything on top of the real price?** The
-     slope next to "indicators on top" must be above 0 by more than twice its
-     "+-" number (and near +1 would mean the market ignores them).
+   - **A. do the indicators add anything on top of the real price?** One row
+     per window length and per coin. The slope next to "indicators on top" must
+     be above 0 by more than twice its "+-" number (near +1 would mean the
+     market ignores them). The "+-" counts each quarter-hour once, because all
+     coins move together.
    - **B. paper trades with the current settings** (one per window, at the
-     logged asking price, fee included), by coin and window, plus the same at
-     other edge thresholds: EV per share must be above 0 by more than twice its
-     "+-" number, over 300 or more settled bets.
-3. Only then set `CRYPTO_LIVE=yes`. Until then the expected result of live
+     logged asking price, fee included), by coin, window length and decision
+     minute, with the first 60% and last 40% of the bets shown separately, plus
+     both rules at other edge thresholds. A line is believable only with 300+
+     bets, EV per share above 0 by more than twice its "+-", and the same sign in
+     both parts. With 60 or so lines on the screen, one of them will look good
+     by luck: pick a line first, then check it on the next days.
+3. Only then set `CRYPTO_LIVE=yes`, and add a window length to `CRYPTO_LIVE_TFS`
+   only when its own lines passed. Until then the expected result of live
    trading is a loss of about the fee and spread on every bet.
 
 With real orders: fill-or-kill at the asking price, at most `CRYPTO_PER_ROUND`
