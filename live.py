@@ -776,10 +776,12 @@ def near_ask_band(b, side):
 
 def fill_of(resp, size, limit):
     """(shares, dollars paid) of a fill-or-kill buy, from the exchange's answer: takingAmount is what we
-    got, makingAmount what we paid. Without usable numbers: the order's size at its limit price."""
+    got, makingAmount what we paid. The exchange spends the order's whole dollar amount (size x limit), so a
+    book cheaper than the limit gives MORE than `size` shares (live: 5.4 shares for $2.55 on a 0.51 limit).
+    Without usable numbers: the order's size at its limit price."""
     try:
         got, paid = float(resp.get("takingAmount")), float(resp.get("makingAmount"))
-        if size * 0.5 <= got <= size * 1.01 and 0 < paid / got <= 1:
+        if size * 0.99 <= got <= size * 1.6 and 0 < paid <= size * limit + 0.01 and 0 < paid / got <= limit + 0.005:
             return round(got, 4), round(paid, 4)
     except (TypeError, ValueError):
         pass
