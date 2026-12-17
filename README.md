@@ -7,6 +7,9 @@ the order book (`STRATEGY=maker`); `STRATEGY=ask` buys at the asking price
 instead, for more bets (see "More bets" below). `weather_no.py` is the older
 paper-only scanner (no keys, never trades).
 
+`crypto.py` is a separate bot for Polymarket's crypto up/down markets; see the last
+section. It starts in watch mode and places no orders.
+
 ## Live trading (real money): `live.py`
 
 ```
@@ -329,3 +332,102 @@ Day-ahead picks lost money when traded live. The forecast error was learned
 from forecasts made only hours ahead, so 1-2 days ahead the model was
 overconfident. That is why live trading uses only same-day markets. Data is
 kept in `~/weather_no_data/`.
+
+## Crypto up/down: `crypto.py` (BTC, ETH, SOL, XRP, HYPE)
+
+Polymarket's "Bitcoin Up or Down" markets (also ETH, SOL, XRP, HYPE) pay $1 for
+"Up" when the price at the end of the window is at or above the price at its
+start. Windows: 5 minutes, 15 minutes, 1 hour (and daily). **There is no
+10-minute market.** The result comes from Chainlink's 60-second average price
+(`<coin>-usd-twap-60s-streams`). Taker fee per share: `rate x price x (1 - price)`,
+with rate 0.05 for BTC 5- and 15-minute markets (1.25c at 50c) and 0.01 for all
+other crypto (0.25c at 50c). Makers pay nothing. Min order 5 shares, tick 1c.
+
+```
+python crypto.py check     # warms up (~15 s), waits for the next decision minute, shows all coins; never trades
+python crypto.py           # watch mode: logs every decision point with the real order books; no keys, no orders
+python crypto.py report    # scores the log on how the windows really settled (paper trading) + the one test that matters
+```
+
+It needs only `crypto.py`, `cryptofeat.py` and `crypto_model.json` next to
+`live.py` (real orders reuse `live.py`'s tested order code and `.env`). Settings
+are `CRYPTO_*` lines in `.env` (see `env.example`). It uses about 100 MB of data a
+day (Coinbase's trade tape). `crypto_fit.py` rebuilds the model (needs numpy and
+150 days of candles; not for the phone). Real orders need `CRYPTO_LIVE=yes`;
+the weather bot's `LIVE=` setting does not affect it.
+
+**Read this before going live: no profit has been shown.** Details below.
+
+### The setup
+
+Once a minute, for each coin, the bot rebuilds the 1-minute candle that just
+closed from Coinbase's trade tape (Coinbase's candle service lags and shows
+half-finished candles, so it is only used for candles older than 10 minutes) and
+computes, all in "1-minute sigma" units (so a quiet night and a wild US open
+look alike):
+
+| you asked for | how it is measured |
+|---|---|
+| FVG (fair value gap) | 3-bar gaps on 1-, 5- and 15-minute bars, until price trades back through them: distance to the nearest unfilled bullish gap below (support) and bearish gap above (resistance), "inside a gap", recent gap momentum |
+| liquidity sweep | price pokes through a swing high/low (pivots), the previous hour's or the previous day's high/low and closes back inside the same bar; recent bullish/bearish sweeps per bar size, fading with time |
+| order flow | volume delta (buy minus sell volume) per minute from where the candle closed in its range, plus the tick rule; imbalance over 3/5/15/60 minutes; price-vs-flow divergence |
+| VWAP | anchored at 00:00 UTC and rolling 60 minutes: distance, band position, slope, volume vs normal |
+| EMA | 9/21/55: fast-slow gap, distance of price to EMA21/EMA55, EMA21 slope |
+
+Where a 5-minute window is 0-1 minutes old, or a 15-minute window 0-3 minutes old,
+a ridge logistic regression (fitted per window length and minute, on 149 days
+of five coins) turns "how far is the price from the start price, in units of
+the move still to come" plus those indicators into P(Up). The first part alone
+is a plain digital-option model; the indicators only correct it. The bot buys
+the side whose chance minus asking price minus fee is at least `CRYPTO_EDGE`
+(5c), when the book is tight (spread <= 3c), the ask is 0.25-0.75, the model is
+within 12c of the market, and the ask holds 5 shares. Each decision prints the
+three indicators that moved the model most. The 1-hour windows are left out
+(no signal, and spreads of 6-8c); HYPE and XRP are logged but their spreads
+usually fail the filter.
+
+### What the tests say
+
+| test | result |
+|---|---|
+| 149 days x 5 coins, trained on the first 60 / 90 / 120 days and tested on the next 30 each time: does the model beat the plain price-distance model? | A little. Log-loss gain (x1e-4, three folds): 5m+0 +15 +7 +8, 5m+1 +10 +12 +6, 15m+0 +9 +1 +5, 15m+1 -1 +7 +17, 15m+2 -1 +7 +8, 15m+3 0 +10 +21. About 0.1-0.3% better. None from minute 2 of a 5-minute window on, none for 1-hour windows. |
+| which indicators carry it (5m+0) | EMA stretch +10, VWAP +11, order flow +8, FVG +7, liquidity sweeps +3, and plain 5/15/60-minute momentum +10. The main effect is "price stretched above EMA55 falls back"; sweeps add least. |
+| real BTC prices (863 five-minute windows, 960 fifteen-minute windows with real trades): buy when the model sees >= 3c edge | **Loses.** 5m: -1.2 to -2.4c a share, 15m: -2.6 to -3.7c, after fees. |
+| do the indicators add anything to the market's own price? (slope: 0 = nothing, +1 = the market ignores them) | 5m +0.09 +- 0.59, 15m -0.44 +- 0.49: no sign of it. The plain model is worse than the market (-0.16 and -0.45 +- 0.11). |
+| buying BTC at any real price from 0.25 to 0.75 | 5m: -0.5 to -1.6c a share, 15m: -0.4 to -1.3c (fee + spread); no price or time-left bucket was clearly positive. 1-hour: -0.6 to +0.3c (zero). |
+| Up + Down asking prices adding to less than $1 (risk-free) | never, in 300 snapshots x 5 coins x 2 window lengths |
+| spreads (median) | BTC, ETH, SOL 1c; XRP 1-2c; HYPE 2-6c and thin; 1-hour 6-8c |
+
+So the indicators carry a small real signal against a naive model, but
+Polymarket's prices already contain it, and the fee plus spread cost 1-2c a
+share. ETH, SOL, XRP and HYPE could not be tested on real prices: Polymarket
+deletes the price history of closed up/down markets. That is what watch mode
+is for. Replays of "what the bot would have earned" would have been wrong anyway:
+a phone sees prices seconds after the exchange does, and moves of a few
+seconds shift a 5-minute market by several cents.
+
+### How to find out if it works on your phone
+
+1. `python crypto.py` for 3 days or more (a second Termux session; the weather
+   bot can keep running). `termux-wake-lock` keeps the phone awake.
+2. `python crypto.py report` shows two things:
+   - **A. do the indicators add anything on top of the real price?** The
+     slope next to "indicators on top" must be above 0 by more than twice its
+     "+-" number (and near +1 would mean the market ignores them).
+   - **B. paper trades with the current settings** (one per window, at the
+     logged asking price, fee included), by coin and window, plus the same at
+     other edge thresholds: EV per share must be above 0 by more than twice its
+     "+-" number, over 300 or more settled bets.
+3. Only then set `CRYPTO_LIVE=yes`. Until then the expected result of live
+   trading is a loss of about the fee and spread on every bet.
+
+With real orders: fill-or-kill at the asking price, at most `CRYPTO_PER_ROUND`
+(1) new bet a minute, `CRYPTO_DAILY_MAX` (6) a day, `CRYPTO_MAX_OPEN` (3)
+unsettled, stop for the day at `CRYPTO_LOSS_STOP` ($3) of settled losses, one
+bet per window, never above your balance; a file named `STOP` in
+`~/weather_no_data/` blocks all new orders (the weather bot's too). Fills go to
+`crypto_orders.jsonl` with the cash that really left your balance, and `report`
+lists them. **Winners are not paid out by themselves:** claim them on
+polymarket.com (Portfolio, Claim); until then the cash stays locked, so $23
+funds only a handful of 5-share bets between claims. Both bots use the same
+balance.
