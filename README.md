@@ -346,17 +346,28 @@ other crypto (0.25c at 50c). Makers pay nothing. Min order 5 shares, tick 1c.
 ```
 python crypto.py check     # warms up (~15 s), waits for the next decision minute, shows all coins; never trades
 python crypto.py           # watch mode: logs every decision point with the real order books; no keys, no orders
-python crypto.py report    # scores the log on how the windows really settled (paper trading) + the one test that matters
+python crypto.py report    # scores the logs on how the windows really settled (paper trading) + the tests that matter
 ```
+
+It runs **two rules side by side**, each with its own switch, log, daily limits and
+loss stop (they only share the "one bet per window" check and the balance):
+
+| rule | when it looks | what it bets on | win rate you should expect | real orders |
+|---|---|---|---|---|
+| early (indicators) | minute 0-1 of a 5-minute window (15-minute: 0-3) | the side whose price is off by about 3c or more after the indicators' correction | about 45-50%: a coin flip with a small edge, if any | `CRYPTO_LIVE=yes` |
+| **late favourites** | the last minute of a 5-minute window: 60, 45 and 30 s before the end | the side that is already clearly ahead, only when its real price is below its calibrated chance | 95-99%: you win nearly always, but one loss costs 20-30 wins | `CRYPTO_LATE_LIVE=yes` |
+
+The late rule is **watch only until you switch it on**: it logs every look and
+`report` (section C) scores it on the real settled windows.
 
 It needs only `crypto.py`, `cryptofeat.py` and `crypto_model.json` next to
 `live.py` (real orders reuse `live.py`'s tested order code and `.env`). Settings
 are `CRYPTO_*` lines in `.env` (see `env.example`). It uses about 100 MB of data a
-day (Coinbase's trade tape). `crypto_fit.py` rebuilds the model (needs numpy and
+day (Coinbase's trade tape), plus about 50 MB for the late looks. `crypto_fit.py` rebuilds the model (needs numpy and
 150 days of candles; not for the phone). Real orders need `CRYPTO_LIVE=yes`;
 the weather bot's `LIVE=` setting does not affect it.
 
-**Read this before going live: no profit has been shown.** In every real-price test the indicators were at best a hair above zero and the sample was one coin (BTC). Details below.
+**Read this before going live: no profit has been shown, for either rule.** In every real-price test the indicators were at best a hair above zero and the sample was one coin (BTC). The late rule has the best odds of the ideas tested, but its prices were fair in the 115 recorded windows, so it may never fire, and the most it can earn is about +1c a share. Details below.
 
 ### The setup
 
@@ -396,6 +407,60 @@ windows (`CRYPTO_LIVE_TFS=5`) until the 15-minute lines in `report` prove
 themselves; watch mode logs both. The 1-hour windows are left out (no signal,
 spreads of 6-8c); HYPE and XRP are logged but their spreads usually fail the filter.
 
+### Late favourites: the high-win-rate rule
+
+**Idea.** The result is Chainlink's 60-second average at the end. With 60 s or
+less to go, most of that average is already known, so a coin that is clearly
+ahead of its start price nearly always finishes ahead. The bot computes `z` = how
+many sigmas ahead the expected final average is (the seen part of the last minute
+is fixed, only the rest can move; sigma is the coin's own 1-minute volatility),
+and turns it into a win chance with a table measured on 215,935 five-minute
+windows (149 days x 5 coins, decision 60 s before the end):
+
+| leader ahead by (sigma) | plain normal curve says | really won | difference |
+|---|---|---|---|
+| 0 - 0.5 | 59.7% | 63.4% | +3.7c |
+| 0.5 - 1 | 77.1% | 82.4% | +5.3c |
+| 1 - 1.5 | 89.1% | 92.9% | +3.7c |
+| 1.5 - 2 | 95.8% | 97.2% | +1.4c |
+| 2 - 2.5 | 98.7% | 98.7% | 0 |
+| 2.5 - 3 | 99.7% | 99.5% | -0.1c |
+| 3 - 4 | | 99.8% | |
+
+**Rule.** At 60, 45 and 30 s before the end of a 5-minute window, for each coin: the
+leader must be at least `CRYPTO_LATE_Z` (1.5) sigma ahead; the market's own price
+for it must be at least `CRYPTO_LATE_MKT_MIN` (0.80) (if Polymarket disagrees with
+the exchange, one of them is wrong, so the bot stays out); its real ask must be at
+most 0.985, the spread at most 3c and 5 shares must be offered; and
+`chance - 0.5c - ask - fee` must be at least `CRYPTO_LATE_EDGE` (2c). That is a
+real price a few cents under the calibrated chance: at 2.5 sigma, an ask of 0.96
+or lower. It buys 5 shares fill-or-kill, one bet at a time (the coins move
+together, so a second one only doubles the same risk), at most 10 a day, and
+stops for the day at `CRYPTO_LATE_LOSS_STOP` ($4) of settled late losses, which
+means after the first loss.
+
+**What the real prices say (read this):**
+
+| test | result |
+|---|---|
+| BTC prints, 10 days, cluster-robust: win-minus-price per share by price band | cheap tickets 10-40c: **-0.8 to -3.5c** (the worst band, so "lose 7 of 10 for a big win" costs the most); middle: about -1c; favourites 75-97c in the last 90 s: **+0.7 to +2.1c** (about 1.6 se, picked after looking, so weak) |
+| 115 settled windows with recorded books (90 five-minute, 25 fifteen-minute, Dec 17) | the favourite's ask follows fair value: at 1.5+ sigma it was 0.965-0.999, which leaves no room for the 2c edge. EV a share by time left: 90 s -1.9 +- 3.4c, 60 s -3.7 +- 5.2c, 45 s +1.5 +- 0.5c, 30 s +1.9 +- 1.3c, 20 s +3.8 +- 2.3c (small samples) |
+| odd books late in a window | favourite asks of 0.01, 0.10, 0.39 when our price disagreed with Polymarket's. That is why the market must agree |
+
+So the rule is an anomaly hunter: it will often do nothing, and it buys only when
+a favourite is quoted a few cents cheaper than it should be. Section C of
+`report` shows, for every look in the log, how often it would have fired and what
+it would have made.
+
+**The money, honestly.** At an ask of 0.95 you win 5c a share when right and lose
+95c when wrong: break-even win rate 95-98% and one loss wipes out 20-30 wins.
+A bet of 5 shares risks about $4.75 to make about $0.25 (a few cents more at
+a bigger edge). If the best real-price result (+1 to +2c a share) held, 10 bets a
+day would make $0.50-1 a day, nowhere near $5 a day, and each bet puts about a
+quarter of a $20 balance at risk. Turn it on only after section C shows 300+ bets
+with EV above twice its "+-", the same sign in the first and last part, and a
+loss rate no worse than the table's.
+
 ### What the tests say
 
 | test | result |
@@ -425,7 +490,8 @@ it can see as the current price, and `report` shows how old that price was.
 
 1. `python crypto.py` for 3 days or more (a second Termux session; the weather
    bot can keep running). `termux-wake-lock` keeps the phone awake.
-2. `python crypto.py report` shows two things:
+2. `python crypto.py report` shows four things (the output is long: send it through
+   `less`, or `python crypto.py report | grep -A60 "^C)"` for one part):
    - **A. do the indicators add anything on top of the real price?** One row
      per window length and per coin. The slope next to "indicators on top" must
      be above 0 by more than twice its "+-" number (near +1 would mean the
@@ -438,14 +504,26 @@ it can see as the current price, and `report` shows how old that price was.
      bets, EV per share above 0 by more than twice its "+-", and the same sign in
      both parts. With 60 or so lines on the screen, one of them will look good
      by luck: pick a line first, then check it on the next days.
-3. Only then set `CRYPTO_LIVE=yes`, and add a window length to `CRYPTO_LIVE_TFS`
-   only when its own lines passed. Until then the expected result of live
-   trading is a loss of about the fee and spread on every bet.
+   - **C. late favourites (paper)**: a fairness table (for every look with the
+     leader 1+ sigma ahead and the market agreeing: the table's chance, how often
+     the leader really won, the average ask and the EV a share after fee), then the
+     rule's own paper bets by coin and by seconds left, the first 60% and last 40%,
+     the same rule at other edge and sigma settings, how many wins one loss
+     costs, and the losing bets. A line with no loss says how big the true loss
+     rate could still be: 300 bets without a loss only prove it is below about 1%.
+   - **D. real orders** of both rules, win or loss, with the cash that really left
+     your balance (late bets show the seconds left).
+3. Only then set `CRYPTO_LIVE=yes` (early rule) or `CRYPTO_LATE_LIVE=yes` (late
+   rule), and add a window length to `CRYPTO_LIVE_TFS` only when its own lines
+   passed. Until then the expected result of live trading is a loss of about the
+   fee and spread on every bet (early rule) or an occasional $5 loss against a few
+   cents of gain (late rule).
 
-With real orders: fill-or-kill at the asking price, at most `CRYPTO_PER_ROUND`
+With real orders (early rule): fill-or-kill at the asking price, at most `CRYPTO_PER_ROUND`
 (1) new bet a minute, `CRYPTO_DAILY_MAX` (6) a day, `CRYPTO_MAX_OPEN` (3)
 unsettled, stop for the day at `CRYPTO_LOSS_STOP` ($3) of settled losses, one
-bet per window, never above your balance; a file named `STOP` in
+bet per window, never above your balance (the late rule has its own limits,
+above, and its own count of bets and losses); a file named `STOP` in
 `~/weather_no_data/` blocks all new orders (the weather bot's too). Fills go to
 `crypto_orders.jsonl` with the cash that really left your balance, and `report`
 lists them. **Winners are not paid out by themselves:** claim them on

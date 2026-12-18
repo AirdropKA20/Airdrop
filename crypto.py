@@ -22,6 +22,12 @@ What it does, once a minute, for each coin:
      Compares that with the real asking price, minus Polymarket's taker fee, and applies the filters below.
 Polymarket resolves from Chainlink's 60-second average price; Coinbase's OHLC4 candle is the stand-in.
 
+Second rule, "late favourites" (CRYPTO_LATE): in the last minute of a window the result is mostly decided, because Polymarket
+settles on the 60-second average price. At 60, 45 and 30 seconds before the end the bot measures how far ahead the leading side
+is (in sigmas of what can still change), turns that into a chance with a table measured on 149 days of candles, and compares it
+with the real asking price. Every coin is logged at every look (crypto_late.jsonl); real orders only with CRYPTO_LATE_LIVE=yes.
+It buys only when the market also thinks that side is ahead (the market sometimes knows something Coinbase does not).
+
 Settings (.env, all optional):
     CRYPTO_LIVE=no          yes = real fill-or-kill orders at the asking price
     CRYPTO_LIVE_TFS=5       live orders only on these window lengths (15 is logged and scored, not traded, until report says so)
@@ -40,6 +46,18 @@ Settings (.env, all optional):
     CRYPTO_MAX_OPEN=3       live: bets whose window has not settled yet
     CRYPTO_PER_ROUND=1      live: new bets per minute (coins move together, so more is one big bet)
     CRYPTO_DELAY=3          seconds after the minute to wait (the trade tape runs 0-4 s behind)
+  Late favourites:
+    CRYPTO_LATE=yes         look at the last minute of every window and log it (no = off; it uses more data traffic)
+    CRYPTO_LATE_LIVE=no     yes = real fill-or-kill orders for this rule (separate from CRYPTO_LIVE)
+    CRYPTO_LATE_TFS=5       window lengths
+    CRYPTO_LATE_AT=60,45,30 seconds before the end at which it looks
+    CRYPTO_LATE_Z=1.5       the leading side must be at least this many sigmas ahead
+    CRYPTO_LATE_EDGE=0.02   calibrated chance - ask - fee must be at least this
+    CRYPTO_LATE_HAIRCUT=0.005  taken off the calibrated chance as a safety margin
+    CRYPTO_LATE_ASK_MAX=0.985  never pay more than this
+    CRYPTO_LATE_MKT_MIN=0.80   the market's own price for that side must be at least this (it must agree)
+    CRYPTO_LATE_SHARES=5 CRYPTO_LATE_DAILY_MAX=10 CRYPTO_LATE_LOSS_STOP=4 CRYPTO_LATE_MAX_OPEN=1 CRYPTO_LATE_PER_TICK=1
+    CRYPTO_LATE_MAX_LAG=10  skip a coin whose newest trade is older than this many seconds
 Create a file named STOP in ~/weather_no_data/ to block all new orders (same file as the weather bot).
 Winners are NOT paid out by themselves: claim them on polymarket.com (Portfolio -> Claim).
 """
@@ -65,6 +83,7 @@ HOME = os.path.join(os.path.expanduser("~"), "weather_no_data")
 LOG = os.path.join(HOME, "crypto_log.jsonl")
 LEDGER = os.path.join(HOME, "crypto_orders.jsonl")
 OUTCOMES = os.path.join(HOME, "crypto_outcomes.json")
+LATE_LOG = os.path.join(HOME, "crypto_late.jsonl")
 STOP = os.path.join(HOME, "STOP")
 MODEL = os.path.join(HERE, "crypto_model.json")
 CB = "https://api.exchange.coinbase.com"
@@ -75,6 +94,11 @@ REWARM_MIN = 10      # Coinbase's candle service is only trustworthy for candles
 READY_N = 300        # the model was fitted on rows with at least this much history
 FRESH_PRICE = True   # "current price" = the newest trade seen (a few seconds after the minute), not the candle's close:
                      # on recorded quotes each second of stale price adds noise between model and market (5m: rms 5.3c fresh, 7.5c at 4 s)
+# Late rule: chance that the side that is ahead wins, by how far ahead it is (|z|, in sigmas of what can still change), measured
+# 60 s before the end of 5-minute windows on 149 days x 5 coins (215,935 windows, OHLC4 stand-in for Chainlink's average).
+# A plain normal curve understates it for |z| < 2 (the 60-minute volatility is a bit high for a quiet minute); it matches from 2 up.
+LATE_TABLE = ((0.0, 0.50), (0.25, 0.634), (0.74, 0.824), (1.24, 0.929), (1.74, 0.972), (2.24, 0.987), (2.74, 0.995), (3.4, 0.998), (4.5, 0.9995))
+LATE_GRACE = 12      # a late look that is more than this many seconds behind schedule is skipped
 
 
 # ----------------------------------------------------------------------------- settings
@@ -92,10 +116,19 @@ def load_env():
 
 def make_cfg(env):
     f = lambda k, d: float(env.get(k, d))
+    on = lambda k, d="no": str(env.get(k, d)).strip().lower() in ("yes", "y", "true", "1")
     rule = "model" if str(env.get("CRYPTO_RULE", "adjust")).strip().lower() == "model" else "adjust"
     return SimpleNamespace(
         rule=rule,
-        live=str(env.get("CRYPTO_LIVE", "no")).lower() in ("yes", "y", "true", "1"),
+        live=on("CRYPTO_LIVE"),
+        late=on("CRYPTO_LATE", "yes"), late_live=on("CRYPTO_LATE_LIVE"),
+        late_tfs=[int(x) for x in str(env.get("CRYPTO_LATE_TFS", "5")).split(",") if x.strip()],
+        late_at=sorted({int(x) for x in str(env.get("CRYPTO_LATE_AT", "60,45,30")).split(",") if x.strip()}, reverse=True),
+        late_z=f("CRYPTO_LATE_Z", 1.5), late_edge=f("CRYPTO_LATE_EDGE", 0.02), late_haircut=f("CRYPTO_LATE_HAIRCUT", 0.005),
+        late_ask_max=f("CRYPTO_LATE_ASK_MAX", 0.985), late_mkt_min=f("CRYPTO_LATE_MKT_MIN", 0.80),
+        late_shares=int(f("CRYPTO_LATE_SHARES", 5)), late_daily_max=int(f("CRYPTO_LATE_DAILY_MAX", 10)),
+        late_loss_stop=f("CRYPTO_LATE_LOSS_STOP", 4), late_max_open=int(f("CRYPTO_LATE_MAX_OPEN", 1)),
+        late_per_tick=int(f("CRYPTO_LATE_PER_TICK", 1)), late_max_lag=f("CRYPTO_LATE_MAX_LAG", 10),
         coins=[c.strip().lower() for c in str(env.get("CRYPTO_COINS", "btc,eth,sol,xrp,hype")).split(",") if c.strip()],
         tfs=[int(x) for x in str(env.get("CRYPTO_TFS", "5,15")).split(",") if x.strip()],
         live_tfs=[int(x) for x in str(env.get("CRYPTO_LIVE_TFS", "5")).split(",") if x.strip()],
@@ -264,6 +297,7 @@ class Feed:
         self.tw = {c: {} for c in coins}      # minute start -> OHLC4 (the stand-in for Chainlink's 60 s average)
         self.last_trade = {c: None for c in coins}   # time and price of the newest trade seen (how far behind the tape is)
         self.last_px = {c: None for c in coins}
+        self.tr = {c: [] for c in coins}      # the trades fetched by the last sync (oldest first): the late rule averages them
 
     def commit(self, coin, cd):
         t, o, h, l, c, v = cd
@@ -301,6 +335,7 @@ class Feed:
             self.warm(coin, T)
         since = e.t + 60
         tr = tape(coin, since, deadline)
+        self.tr[coin] = tr
         self.last_trade[coin] = tr[-1][0] if tr else None
         self.last_px[coin] = tr[-1][2] if tr else None
         cds = build_candles(tr, since, T - 60, e.c)
@@ -492,6 +527,90 @@ def decide(q, p, up, dn, rate, cfg, min_size=5.0, accepting=True):
     return ev
 
 
+# ----------------------------------------------------------------------------- the late rule
+def rms_sigma(closes):
+    """Root-mean-square 1-minute log return of the closes given: the volatility LATE_TABLE was measured with."""
+    r = [math.log(b / a) for a, b in zip(closes, closes[1:]) if a > 0 and b > 0]
+    return math.sqrt(sum(x * x for x in r) / len(r)) if len(r) >= 30 else None
+
+
+def late_p(absz):
+    """Chance that the side that is |z| sigmas ahead wins (LATE_TABLE, straight lines in between)."""
+    t = LATE_TABLE
+    if absz <= t[0][0]:
+        return t[0][1]
+    for (x0, y0), (x1, y1) in zip(t, t[1:]):
+        if absz <= x1:
+            return y0 + (y1 - y0) * (absz - x0) / (x1 - x0)
+    return t[-1][1]
+
+
+def avg_price(trades, a, b, start_px):
+    """Average price over the seconds a..b (epoch). The price of a second is the newest trade at or before it
+    (start_px until the first trade). trades: [(time, id, price, size)] oldest first."""
+    i, px, tot, n = 0, start_px, 0.0, 0
+    for u in range(int(a), int(b) + 1):
+        while i < len(trades) and trades[i][0] <= u:
+            px = trades[i][2]
+            i += 1
+        tot += px
+        n += 1
+    return tot / n if n else start_px
+
+
+def late_z(S, aobs, ref, sg, left):
+    """How far ahead the leader is: ln(expected final 60 s average / start reference) in sigmas of what can still change.
+    left = seconds until the end, counted from the newest trade; aobs = average price of the part of the final minute that
+    has been seen (None when more than a minute is left). The result is the average of the last 60 s, so the part already
+    seen is fixed and only the rest can move."""
+    ell = left / 60.0
+    if ell < 1.0 and aobs is not None:
+        etw, tau = (1.0 - ell) * aobs + ell * S, ell ** 3 / 3.0
+    else:
+        etw, tau = S, max(ell - 2.0 / 3.0, 1.0 / 3.0)
+    return math.log(etw / ref) / (sg * math.sqrt(max(tau, 0.005)))
+
+
+def late_decide(z, up, dn, rate, cfg, min_size=5.0, accepting=True, lag=None):
+    """The late rule from z and the two books. Buys the side that is ahead when the real ask is lower than its calibrated
+    chance by at least CRYPTO_LATE_EDGE, and the market itself also has that side ahead. Used by the bot and by `report`.
+    Returns dict(act 'buy-up'/'buy-dn'/'skip', why, side, ask, edge, pf = our chance, mid = the market's chance of that side)."""
+    side = "up" if z >= 0 else "dn"
+    k = up if side == "up" else dn
+    absz = abs(z)
+    pf = late_p(absz) - cfg.late_haircut
+    mu = mid_of(up, dn)
+    mid = None if mu is None else (mu if side == "up" else 1.0 - mu)
+    out = dict(side=side, pf=round(pf, 4), mid=None if mid is None else round(mid, 4), edge=None, ask=None)
+
+    def skip(why):
+        return {**out, "act": "skip", "why": why}
+    if not accepting:
+        return skip("market closed")
+    if lag is not None and lag > cfg.late_max_lag:
+        return skip(f"price data {lag:.0f} s old")
+    if absz < cfg.late_z:
+        return skip(f"only {absz:.1f} sigma ahead")
+    if k is None:
+        return skip("no book")
+    if k[2] is None:
+        return skip("no ask: nobody sells the leader")
+    ask, bid, asz = k[2], k[0], k[3]
+    edge = pf - ask - fee_of(rate, ask)
+    out.update(edge=round(edge, 4), ask=ask)
+    if mid is None or mid < cfg.late_mkt_min:
+        return skip("the market does not agree" + ("" if mid is None else f" ({mid:.2f})"))
+    if ask > cfg.late_ask_max + 1e-9:
+        return skip(f"ask {ask:.3f} above {cfg.late_ask_max:g}")
+    if bid is None or ask - bid > cfg.max_spread + 1e-9:
+        return skip("spread too wide")
+    if asz < max(cfg.late_shares, math.ceil(min_size)):
+        return skip(f"only {asz:g} shares at the ask")
+    if edge < cfg.late_edge:
+        return skip("edge too small")
+    return {**out, "act": "buy-" + side, "why": ""}
+
+
 def fill_of(resp, size, limit):
     """(shares, dollars paid) of a fill-or-kill buy from the exchange's answer (same as live.fill_of)."""
     try:
@@ -554,6 +673,7 @@ class Bot:
         self.feed = Feed(cfg.coins)
         self.meta = {}
         self.rounds = self.logged = self.bets = 0
+        self.late_looks = self.late_logged = self.late_cands = self.late_bets = 0
 
     def candidates(self, T):
         """(coin, minutes, offset, window start) that have a fitted model at the minute that ended at T."""
@@ -643,17 +763,153 @@ class Bot:
         if os.path.exists(STOP):
             return "STOP file"
         today = iso(T)[:10]
-        todays = [x for x in led if x["ts"][:10] == today]
+        mine = [x for x in led if x.get("rule", "early") == "early"]       # the late rule keeps its own counts
+        todays = [x for x in mine if x["ts"][:10] == today]
         if len(todays) >= c.daily_max:
             return f"{c.daily_max} bets today"
         pnl = sum(self.pnl_of(x, outc) for x in todays if x["slug"] in outc)
         if pnl <= -c.loss_stop:
             return f"daily loss stop ({pnl:+.2f})"
-        if sum(1 for x in led if x["slug"] not in outc and x["end"] > T - 600) >= c.max_open:
+        if sum(1 for x in mine if x["slug"] not in outc and x["end"] > T - 600) >= c.max_open:
             return f"{c.max_open} bets still open"
         if any(x["slug"] == r["slug"] for x in led):
             return "already bought in this window"
         return ""
+
+    def blocked_late(self, r, led, outc, T):
+        c = self.cfg
+        if os.path.exists(STOP):
+            return "STOP file"
+        today = iso(T)[:10]
+        mine = [x for x in led if x.get("rule") == "late"]
+        todays = [x for x in mine if x["ts"][:10] == today]
+        if len(todays) >= c.late_daily_max:
+            return f"{len(todays)} late bets today (limit {c.late_daily_max})"
+        pnl = sum(self.pnl_of(x, outc) for x in todays if x["slug"] in outc)
+        if pnl <= -c.late_loss_stop:
+            return f"daily loss stop ({pnl:+.2f})"
+        if sum(1 for x in mine if x["slug"] not in outc and x["end"] > T - 600) >= c.late_max_open:
+            return f"{c.late_max_open} late bets still open (limit)"
+        if any(x["slug"] == r["slug"] for x in led):
+            return "already bought in this window"
+        return ""
+
+    # --- late favourites: the last minute of a window
+    def late_snapshot(self, coin, s0, end, T, deadline):
+        """What the late rule needs for one coin: newest price, start reference, volatility, how far ahead the leader is."""
+        tent = self.feed.sync(coin, T, deadline)
+        e = self.feed.eng[coin]
+        tr = self.feed.tr.get(coin) or []
+        if tent is None or e.n < READY_N or not tr:
+            raise RuntimeError(f"{coin}: not enough data ({e.n} candles, {len(tr)} trades)")
+        ref = self.feed.tw[coin].get(s0 - 60)
+        sg = rms_sigma((list(e.closes) + [tent[4]])[-61:])
+        if ref is None or not sg:
+            raise RuntimeError(f"{coin}: no start reference or volatility")
+        u, S = tr[-1][0], tr[-1][2]
+        left = end - u
+        if left <= 5:
+            raise RuntimeError(f"{coin}: window almost over")
+        aobs = avg_price(tr, end - 60, u, tent[4]) if left < 60 else None
+        return dict(S=S, u=u, ref=ref, sg=sg, aobs=aobs, left=left, lag=max(0.0, now() - u), z=late_z(S, aobs, ref, sg, left))
+
+    def late_round(self, tf, end, L, trade=True):
+        """One look at the last minute of the window ending at `end` (about L seconds before it). Returns the logged rows."""
+        c = self.cfg
+        s0 = end - tf * 60
+        T = int(now()) // 60 * 60
+        deadline = time.time() + 15
+        snaps, errs = {}, []
+        with ThreadPoolExecutor(max_workers=len(c.coins)) as ex:
+            futs = {co: ex.submit(self.late_snapshot, co, s0, end, T, deadline) for co in c.coins}
+            for co, fu in futs.items():
+                try:
+                    snaps[co] = fu.result()
+                except Exception as e:
+                    errs.append(f"{co}: {str(e)[:60]}")
+        if errs:
+            print(f"{time.strftime('%H:%M:%S', time.gmtime(now()))} late: no data: {'; '.join(errs)}", flush=True)
+        if not snaps:
+            return []
+        slugs = [slug_of(co, tf, s0) for co in snaps]
+        info = market_info(slugs, self.meta)
+        bk = books([info[s][k] for s in slugs if s in info for k in ("up", "dn")])
+        tnow = now()
+        rows = []
+        for co, slug in zip(snaps, slugs):
+            mi, sn = info.get(slug), snaps[co]
+            if mi is None:
+                continue
+            up, dn = bk.get(mi["up"]), bk.get(mi["dn"])
+            ev = late_decide(sn["z"], up, dn, mi["rate"], c, mi["min_size"], mi["accepting"], sn["lag"])
+            rows.append(dict(ts=round(tnow, 1), slug=slug, coin=co, tf=tf, L=L, left=round(end - tnow, 1), start=s0, end=end,
+                             S=r5(sn["S"]), ref=r5(sn["ref"]), aobs=r5(sn["aobs"]), sg=r5(sn["sg"] * 1e4), z=r5(sn["z"]), lag=r5(sn["lag"]),
+                             up=up, dn=dn, rate=mi["rate"], act=ev["act"], why=ev["why"], edge=ev["edge"], side=ev["side"], pf=ev["pf"],
+                             mid=ev["mid"], ask=ev["ask"], cand=ev["act"] != "skip", live=bool(trade and c.late_live)))
+        if trade and c.late_live and self.broker:
+            self.place_late(tnow, rows, info)
+        append_jsonl(LATE_LOG, rows)
+        self.late_looks += 1
+        self.late_logged += len(rows)
+        self.late_cands += sum(1 for r in rows if r["cand"])
+        for r in rows:
+            if r["cand"]:
+                self.say_late(r)
+        return rows
+
+    def say_late(self, r):
+        tag = r.get("status") or (f"blocked: {r['why']}" if r["act"] == "skip" else "LIVE" if r["live"] else "watch only: NO ORDER SENT")
+        print(f"{time.strftime('%H:%M:%S', time.gmtime(r['ts']))} {r['coin']} {r['tf']}m late, {r['left']:.0f}s left {r['side'].upper()} "
+              f"ask {r['ask']:.3f} edge {r['edge']:+.3f} (z {r['z']:+.1f}, our chance {r['pf']:.3f}, market {r['mid']:.2f}) [{tag}]", flush=True)
+
+    def place_late(self, T, rows, info):
+        c = self.cfg
+        led = [x for x in read_jsonl(LEDGER) if x.get("status") == "filled"]
+        outc = outcomes([x["slug"] for x in led if x["end"] < T - 60]) if led else {}
+        placed = 0
+        for r in sorted((r for r in rows if r["act"].startswith("buy")), key=lambda r: -r["edge"]):
+            why = "" if placed < c.late_per_tick else f"{c.late_per_tick} late bets per look"
+            why = why or self.blocked_late(r, led, outc, T)
+            if why:
+                r["act"], r["why"] = "skip", why
+                continue
+            mi, side = info[r["slug"]], r["side"]
+            k = r[side]
+            tick = mi["tick"]
+            limit = round(math.ceil(k[2] / tick - 1e-9) * tick, 2)
+            size = int(max(c.late_shares, math.ceil(mi["min_size"])))
+            cost = round(size * limit, 2)
+            try:
+                bal = self.broker.balance()
+            except Exception as e:
+                r["act"], r["why"] = "skip", f"balance unknown: {str(e)[:50]}"
+                continue
+            if cost > bal:
+                r["act"], r["why"] = "skip", f"balance ${bal:.2f} < ${cost:.2f}"
+                continue
+            try:
+                resp = self.broker.buy(mi[side], limit, size, mi["neg"])
+            except Exception as e:
+                r["act"], r["why"], r["status"] = "skip", f"order failed: {str(e)[:80]}", "NOT FILLED"
+                continue
+            resp = resp if isinstance(resp, dict) else {"raw": str(resp)}
+            if not (resp.get("success") and str(resp.get("status") or "").lower() == "matched"):
+                r["act"], r["why"], r["status"] = "skip", f"not filled: {str(resp)[:80]}", "NOT FILLED"
+                continue
+            shares, paid = fill_of(resp, size, limit)
+            try:
+                after = self.broker.balance()
+            except Exception:
+                after = None
+            row = dict(ts=iso(now()), slug=r["slug"], coin=r["coin"], tf=r["tf"], off=None, start=r["start"], end=r["end"], side=side,
+                       price=round(paid / shares, 4), shares=shares, cost=paid, cash=None if after is None else round(bal - after, 4),
+                       rate=r["rate"], rule="late", z=r["z"], pf=r["pf"], left=r["left"], edge=r["edge"], order_id=resp.get("orderID"), status="filled")
+            append_jsonl(LEDGER, [row])
+            led.append(row)
+            placed += 1
+            self.late_bets += 1
+            r["status"], r["placed"] = "FILLED", True
+            r["why"] = f"{shares:g} sh @ {paid / shares:.3f} = ${paid:.2f}"
 
     @staticmethod
     def pnl_of(x, outc):
@@ -802,12 +1058,12 @@ def mean_se(v, groups=None):
     return m, math.sqrt(G / (G - 1.0) * sum(t * t for t in S.values())) / n
 
 
-def report(cfg, days=None):
+def early_report(cfg, days=None):
     rows = [r for r in read_jsonl(LOG) if r.get("up") and r.get("dn")]
     if days:
         rows = [r for r in rows if r["ts"] > now() - days * 86400]
     if not rows:
-        print("No log yet. Run  python crypto.py  for a while first.")
+        print("No regular decision points logged yet.")
         return
     outc = outcomes([r["slug"] for r in rows])
     done = [r for r in rows if r["slug"] in outc]
@@ -888,11 +1144,117 @@ def report(cfg, days=None):
                     if t:
                         line(f"edge>={th * 100:g}c", t)
             print("   Trust a line only with 300+ bets, EV above 2 x '+-', and the same sign in 'first 60%' and 'last 40%'.")
-    # C) real orders
+
+
+def late_paper(rows, outc, cfg):
+    """Re-run the late rule on the logged looks (with today's settings): the first look of each window that qualifies.
+    Returns [(row, side, ask, fee, won)] for settled windows."""
+    seen, out = set(), []
+    for r in sorted(rows, key=lambda r: r["ts"]):
+        if r["slug"] in seen or r["slug"] not in outc or r.get("up") is None or r.get("z") is None:
+            continue
+        ev = late_decide(r["z"], r["up"], r["dn"], r["rate"], cfg, 5.0, True, r.get("lag"))
+        if ev["act"] == "skip":
+            continue
+        seen.add(r["slug"])
+        side = ev["side"]
+        out.append((r, side, ev["ask"], fee_of(r["rate"], ev["ask"]), (outc[r["slug"]] == 1) == (side == "up")))
+    return out
+
+
+def late_report(cfg, days=None):
+    rows = [r for r in read_jsonl(LATE_LOG) if r.get("up") and r.get("dn") and r.get("z") is not None]
+    if days:
+        rows = [r for r in rows if r["ts"] > now() - days * 86400]
+    if not rows:
+        return
+    outc = outcomes([r["slug"] for r in rows])
+    done = [r for r in rows if r["slug"] in outc]
+    print(f"\nC) LATE favourites (PAPER, no real money): {len(rows)} looks at the last minute of {len({r['slug'] for r in rows})} windows "
+          f"({iso(rows[0]['ts'])[:16]} .. {iso(rows[-1]['ts'])[:16]} UTC), {len({r['slug'] for r in done})} settled.")
+    if not done:
+        print("   Nothing has settled yet.")
+        return
+
+    def lead(r):
+        """(side, its book, did it win, the market's own chance for it) for the side that is ahead by our price."""
+        side = "up" if r["z"] >= 0 else "dn"
+        mu = mid_of(r["up"], r["dn"])
+        return side, r[side], (outc[r["slug"]] == 1) == (side == "up"), None if mu is None else (mu if side == "up" else 1.0 - mu)
+    big = [lead(r) for r in done if abs(r["z"]) >= cfg.late_z]
+    if big:
+        n0 = sum(1 for _, k, _, _ in big if not (k and k[2] is not None))
+        print(f"   Looks with the leader {cfg.late_z:g}+ sigma ahead: {len(big)}. In {n0} of them ({100 * n0 / len(big):.0f}%) nobody was selling the leader at all (no ask):")
+        print("   a near-certain winner is often not for sale, so this rule can only buy the cases that are still on offer.")
+    print(f"   Is the market fair? Every look with the leader 1+ sigma ahead and the market agreeing (its price >= {cfg.late_mkt_min:.2f}),")
+    print("   leader bought at the real ask. 'table' = our calibrated chance, 'real' = how often the leader really won.")
+    print(f"   {'sigma ahead':12s}{'looks':>7s}{'table':>8s}{'real':>8s}{'avg ask':>9s}   EV/share after fee")
+    for lo, hi in ((1.0, 1.5), (1.5, 2.0), (2.0, 2.5), (2.5, 3.0), (3.0, 99.0)):
+        t = []
+        for r in done:
+            side, k, won, mid = lead(r)
+            if lo <= abs(r["z"]) < hi and k and k[2] is not None and mid is not None and mid >= cfg.late_mkt_min:
+                t.append((r, k[2], fee_of(r["rate"], k[2]), won))
+        if len(t) < 5:
+            continue
+        ev = [(1.0 if w else 0.0) - a - f for _, a, f, w in t]
+        m, se = mean_se(ev, [x[0]["start"] // 900 for x in t])
+        label = f"[{lo:g}, {hi:g})" if hi < 90 else f"{lo:g} and up"
+        print(f"   {label:12s}{len(t):7d}{100 * sum(late_p(abs(x[0]['z'])) for x in t) / len(t):7.1f}%{100 * sum(x[3] for x in t) / len(t):7.1f}%"
+              f"{sum(x[1] for x in t) / len(t):9.3f}   {m * 100:+5.1f}c +- {se * 100:4.1f}")
+    dis = [lead(r) for r in done if abs(r["z"]) >= 1.0]
+    dis = [x for x in dis if x[3] is not None and x[3] < cfg.late_mkt_min]
+    if dis:
+        print(f"   Looks where the market disagreed with us (its price for our leader < {cfg.late_mkt_min:.2f}): {len(dis)}; our leader won {100 * sum(x[2] for x in dis) / len(dis):.0f}% (never bought).")
+    print(f"\n   The rule on paper: leader >= {cfg.late_z:g} sigma ahead, market >= {cfg.late_mkt_min:.2f}, ask <= {cfg.late_ask_max:g}, spread <= {cfg.max_spread * 100:g}c,")
+    print(f"   our chance - {cfg.late_haircut * 100:g}c - ask - fee >= {cfg.late_edge * 100:g}c. One bet per window (the first look that qualifies), "
+          f"{cfg.late_shares} shares, taker fee included.")
+    trades = late_paper(done, outc, cfg)
+    if not trades:
+        print("   no qualifying look has settled yet")
+        return
+
+    def line(name, t):
+        ev = [(1.0 if w else 0.0) - a - f for _, _, a, f, w in t]
+        m, se = mean_se(ev, [x[0]["start"] // 900 for x in t])
+        nl = sum(1 for *_, w in t if not w)
+        note = f"  (no loss yet; the true loss rate can still be about {300 / len(t):.1f}%)" if nl == 0 else ""
+        print(f"   {name:12s} bets {len(t):4d}  lost {nl:3d}  win {100 * sum(w for *_, w in t) / len(t):5.1f}%  "
+              f"avg ask {sum(a for _, _, a, _, _ in t) / len(t):.3f}  EV/share {m * 100:+5.1f}c +- {se * 100:4.1f}  P&L at {cfg.late_shares} sh {m * len(t) * cfg.late_shares:+8.2f}${note}")
+    for coin in cfg.coins:
+        t = [x for x in trades if x[0]["coin"] == coin]
+        if t:
+            line(coin, t)
+    for L in sorted({x[0]["L"] for x in trades}, reverse=True):
+        line(f"{L}s left", [x for x in trades if x[0]["L"] == L])
+    line("ALL", trades)
+    if len(trades) >= 20:
+        ordered = sorted(trades, key=lambda x: x[0]["start"])
+        k = int(len(ordered) * 0.6)
+        line("first 60%", ordered[:k])
+        line("last 40%", ordered[k:])
+    for label, key, ths in (("edge", "late_edge", (0.0, 0.005, 0.01, 0.02, 0.03)), ("sigma", "late_z", (1.0, 1.5, 2.0, 2.5, 3.0))):
+        print(f"   Same rule with another {label} setting:")
+        for th in ths:
+            t = late_paper(done, outc, SimpleNamespace(**{**vars(cfg), key: th}))
+            if t:
+                line(f"edge>={th * 100:g}c" if key == "late_edge" else f"sigma>={th:g}", t)
+    avg = sum(a for _, _, a, _, _ in trades) / len(trades)
+    print(f"   One loss costs about {avg / max(1 - avg, 1e-6):.0f} wins at this price (win rate needed just to break even: {100 * avg:.1f}%).")
+    lost = [x for x in trades if not x[4]]
+    if lost:
+        print("   Losing bets (what the rare loss looks like):")
+        for r, side, ask, fee, won in lost[-6:]:
+            print(f"     {iso(r['ts'])[5:16].replace('T', ' ')} {r['coin']} {r['tf']}m, {r['left']:.0f}s left, {side.upper()} at {ask:.3f}, "
+                  f"{r['z']:+.1f} sigma ahead: lost ${ask * cfg.late_shares:.2f}")
+    print("   Trust a line only with 300+ bets, EV above 2 x '+-', the same sign in 'first 60%' and 'last 40%', AND a loss rate no worse than 'real' above.")
+
+
+def real_orders_report():
     led = [x for x in read_jsonl(LEDGER) if x.get("status") == "filled"]
     if led:
         outc2 = outcomes([x["slug"] for x in led])
-        print("\nC) Real orders")
+        print("\nD) Real orders")
         tot = {"n": 0, "w": 0, "pnl": 0.0, "fee": 0.0, "open": 0, "claim": 0.0}
         for x in sorted(led, key=lambda x: x["ts"]):
             res = outc2.get(x["slug"])
@@ -910,12 +1272,22 @@ def report(cfg, days=None):
                 tot["pnl"] += pnl
                 tot["fee"] += fee
                 tot["claim"] += x["shares"] if won else 0
-            print(f"   {x['ts'][5:16].replace('T', ' ')} {x['coin']} {x['tf']}m+{x['off']} {x['side'].upper():4s} {x['shares']:g} sh @ {x['price']:.3f}  "
+            what = f"{x['tf']}m late {x.get('left') or 0:.0f}s" if x.get("rule") == "late" else f"{x['tf']}m+{x['off']}"
+            print(f"   {x['ts'][5:16].replace('T', ' ')} {x['coin']} {what} {x['side'].upper():4s} {x['shares']:g} sh @ {x['price']:.3f}  "
                   f"{tag:4s} {'' if pnl is None else f'{pnl:+.2f}'}  (fee ~{fee:.2f}, cash spent {x['cash'] if x.get('cash') is not None else '?'})")
         print(f"   settled {tot['n']}, won {tot['w']}, P&L before fees {tot['pnl']:+.2f}$, estimated fees {tot['fee']:.2f}$, {tot['open']} open. "
               f"Winners to claim on polymarket.com: up to ${tot['claim']:.2f}")
     else:
-        print("\nC) No real orders yet (CRYPTO_LIVE=no).")
+        print("\nD) No real order has been filled yet.")
+
+
+def report(cfg, days=None):
+    if not os.path.exists(LOG) and not os.path.exists(LATE_LOG):
+        print("No log yet. Run  python crypto.py  for a while first.")
+        return
+    early_report(cfg, days)
+    late_report(cfg, days)
+    real_orders_report()
 
 
 # ----------------------------------------------------------------------------- commands
@@ -945,15 +1317,40 @@ def banner(cfg):
             f"edge >= {cfg.min_edge * 100:g}c, spread <= {cfg.max_spread * 100:g}c, ask {cfg.ask_min:.2f}-{cfg.ask_max:.2f}, {cfg.shares} shares")
 
 
+def late_banner(cfg):
+    if not cfg.late:
+        return "Late favourites: off (CRYPTO_LATE=no)"
+    mode = "LIVE: real orders" if cfg.late_live else "WATCH only: no orders"
+    return (f"Late favourites ({mode}) | {','.join(map(str, cfg.late_tfs))}-min windows, looks {','.join(map(str, cfg.late_at))} s before the end | "
+            f"ahead by >= {cfg.late_z:g} sigma, market >= {cfg.late_mkt_min:.2f}, ask <= {cfg.late_ask_max:g}, edge >= {cfg.late_edge * 100:g}c, {cfg.late_shares} shares")
+
+
 def make_bot(cfg):
     model = Model()
     broker = None
-    if cfg.live:
+    if cfg.live or (cfg.late and cfg.late_live):
         try:
             broker = Broker()
         except SystemExit as e:
-            sys.exit(f"CRYPTO_LIVE=yes needs the keys in .env: {e}")
+            sys.exit(f"CRYPTO_LIVE=yes / CRYPTO_LATE_LIVE=yes needs the keys in .env: {e}")
     return Bot(model, cfg, broker)
+
+
+def next_event(t, next_T, done, cfg):
+    """What to do next. ('minute', T) is the regular round at T + delay. ('late', (tf, end, L)) is a look at the last minute of
+    the window that ends at `end`, 1 s after the mark end - L; a look that is more than LATE_GRACE s behind is dropped.
+    A late look goes first when both are due at the same moment. Returns (due time, kind, data)."""
+    best = (next_T + cfg.delay, 1, "minute", next_T)
+    if cfg.late:
+        for tf in cfg.late_tfs:
+            sec = tf * 60
+            end = int(t) // sec * sec + sec            # the window that is open now ends here
+            for L in cfg.late_at:
+                key = (tf, end, L)
+                due = end - L + 1.0
+                if key not in done and due >= t - LATE_GRACE and (due, 0, "late", key) < best:
+                    best = (due, 0, "late", key)
+    return best[0], best[2], best[3]
 
 
 def warm_all(bot, T):
@@ -969,6 +1366,7 @@ def warm_all(bot, T):
 
 def check(cfg):
     print(banner(cfg))
+    print(late_banner(cfg))
     print(f"Clock: this device is {sync_clock():+.1f} s off Coinbase (corrected automatically)")
     model = Model()
     print(f"Model: made {model.d['made']} from {model.d['days']} days of {len(model.d['coins'])} coins; "
@@ -1002,20 +1400,24 @@ def main_loop(cfg):
         raise KeyboardInterrupt
 
     def _too_long(*_):
-        raise TimeoutError("round took over 55 s (slow network?) - skipped")
+        raise TimeoutError("took too long (slow network?) - skipped")
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGHUP, _term)
     signal.signal(signal.SIGALRM, _too_long)
     print(banner(cfg), flush=True)
+    print(late_banner(cfg), flush=True)
     if cfg.live:
         print("*** LIVE: real money. In my tests the indicators did not beat Polymarket's prices: expect to lose the fee "
               "and spread (about 1-2c a share) unless `python crypto.py report` shows otherwise. ***", flush=True)
-    else:
+    if cfg.late and cfg.late_live:
+        print("*** LATE rule LIVE: real money. A win pays 1-5c a share, a loss costs the whole price (about 20-30 wins). "
+              "Only section C of `python crypto.py report` can say whether it pays. ***", flush=True)
+    if not cfg.live and not (cfg.late and cfg.late_live):
         print("Watching only: every decision point is logged; `python crypto.py report` scores them on the real prices.", flush=True)
     try:
         print(f"Clock offset {sync_clock():+.1f} s", flush=True)
         bot = make_bot(cfg)
-        if cfg.live:
+        if bot.broker:
             print(f"Balance ${bot.broker.balance():.2f}", flush=True)
         print("Warming up the indicators...", flush=True)
         try:
@@ -1023,25 +1425,47 @@ def main_loop(cfg):
         except Exception as e:                      # the first round finishes the job
             print("warm-up incomplete:", str(e)[:100], flush=True)
         last_beat = 0
+        next_T = int(now()) // 60 * 60 + 60
+        done = set()
         while True:
-            T = int(now()) // 60 * 60 + 60
-            time.sleep(max(0.0, T + cfg.delay - now()))
-            late = now() - T
-            if late > 25:
-                print(f"{iso(T)[11:16]} woke {late:.0f} s late: skipped", flush=True)
-                continue
-            try:
-                signal.alarm(55)
-                bot.round(T)
-            except KeyboardInterrupt:
-                raise
-            except BaseException as e:
-                print("round failed:", str(e)[:150], flush=True)
-            finally:
-                signal.alarm(0)
-            if T - last_beat >= 600:
-                last_beat = T
-                print(f"{iso(T)[11:16]} alive: {bot.rounds} rounds, {bot.logged} decision points logged, {bot.bets} real bets", flush=True)
+            due, kind, data = next_event(now(), next_T, done, cfg)
+            time.sleep(max(0.0, due - now()))
+            if kind == "minute":
+                T = data
+                next_T = int(now()) // 60 * 60 + 60       # after a long sleep (phone doze) jump ahead instead of replaying the missed minutes
+                late = now() - T
+                if late > 25:
+                    print(f"{iso(T)[11:16]} woke {late:.0f} s late: skipped", flush=True)
+                    continue
+                try:
+                    signal.alarm(55)
+                    bot.round(T)
+                except KeyboardInterrupt:
+                    raise
+                except BaseException as e:
+                    print("round failed:", str(e)[:150], flush=True)
+                finally:
+                    signal.alarm(0)
+                if T - last_beat >= 600:
+                    last_beat = T
+                    extra = (f"; late: {bot.late_looks} looks, {bot.late_logged} rows logged, {bot.late_cands} would-buy, {bot.late_bets} real bets"
+                             if cfg.late else "")
+                    print(f"{iso(T)[11:16]} alive: {bot.rounds} rounds, {bot.logged} decision points logged, {bot.bets} real bets{extra}", flush=True)
+            else:
+                done.add(data)
+                tf, end, L = data
+                if now() - (end - L) > LATE_GRACE + 1:
+                    continue
+                try:
+                    signal.alarm(25)
+                    bot.late_round(tf, end, L)
+                except KeyboardInterrupt:
+                    raise
+                except BaseException as e:
+                    print("late look failed:", str(e)[:150], flush=True)
+                finally:
+                    signal.alarm(0)
+                done = {k for k in done if k[1] > now() - 600}
     except (KeyboardInterrupt, BrokenPipeError):
         print("Bot stopped.", flush=True)
 
