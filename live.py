@@ -57,10 +57,16 @@ def load_env():
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 env[k.strip()] = v.split("#")[0].strip().strip('"').strip("'")
+    # a bot started as  BOTX_STRATEGY=maker BOT_TAG=maker python live.py  uses its own settings
+    # (start_all.sh does this); everything else comes from .env
+    for k, v in os.environ.items():
+        if k.startswith("BOTX_"):
+            env[k[5:]] = v
     return env
 
 
 ENV = load_env()
+TAG = os.environ.get("BOT_TAG", "").strip()
 LIVE = ENV.get("LIVE", "yes").lower() != "no"
 STAKE = float(ENV.get("STAKE", 5))
 STAKE_MAX = float(ENV.get("STAKE_MAX", 15))
@@ -129,7 +135,7 @@ def cities_line():
         line += f"; skipping {len(it.SKIP_CITIES)}: {', '.join(sorted(it.SKIP_CITIES))}"
     return line
 LOSS_STOP = float(ENV.get("LOSS_STOP", 10))             # daily loss cap: today's fills down this much -> pause
-ORDERS_STATE = os.path.join(w.HOME, "maker_orders.json")
+ORDERS_STATE = os.path.join(w.HOME, f"maker_orders{'_' + TAG if TAG else ''}.json")
 
 
 try:  # Polymarket's current library (CLOB v2); the old one is rejected now
@@ -1241,7 +1247,7 @@ def single_instance():
     global _LOCK
     import fcntl
     os.makedirs(w.HOME, exist_ok=True)
-    f = os.fdopen(os.open(os.path.join(w.HOME, "live.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+")
+    f = os.fdopen(os.open(os.path.join(w.HOME, f"live{'_' + TAG if TAG else ''}.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

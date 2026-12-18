@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# One command for both bots (Termux):  bash ~/weather_no/start_all.sh   [start|stop|status|logs]
+# One command for all bots (Termux):  bash ~/weather_no/start_all.sh   [start|stop|status|logs]
 cd "$(dirname "$0")" || exit 1
 D="$HOME/weather_no_data"; mkdir -p "$D"
 case "${1:-start}" in
-  stop)   pkill -f live.py; pkill -f crypto.py; echo "both bots stopped"; exit 0 ;;
+  stop)   pkill -f live.py; pkill -f crypto.py; echo "all bots stopped"; exit 0 ;;
   status) pgrep -fa 'live.py|crypto.py' || echo "no bot is running"; exit 0 ;;
-  logs)   echo "--- weather"; tail -n 8 "$D/bot.log"; echo "--- crypto"; tail -n 8 "$D/crypto.log"; exit 0 ;;
+  logs)   for f in ask maker crypto; do echo "--- $f"; tail -n 5 "$D/$f.log" 2>/dev/null; done; exit 0 ;;
 esac
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock   # keep the phone awake
 pkill -f live.py; pkill -f crypto.py; sleep 2                     # no double copies
-nohup python live.py   >> "$D/bot.log"    2>&1 &
+# weather ask: variant A (ask 0.30-0.70, >=85% sure, your city list from .env). It already contains the
+# 1st setup (0.45-0.70) and variant B (later start), so those are not run again: a second copy would
+# only buy the same market twice.
+BOT_TAG=ask BOTX_ASK_MIN=0.30 nohup python live.py >> "$D/ask.log" 2>&1 &
+# weather maker: variant C, maker (limit orders) on the 32 stable cities
+BOT_TAG=maker BOTX_STRATEGY=maker BOTX_CITIES=stable nohup python live.py >> "$D/maker.log" 2>&1 &
 nohup python crypto.py >> "$D/crypto.log" 2>&1 &
-sleep 6
+sleep 8
 echo "Running:"; pgrep -fa 'live.py|crypto.py'
-echo "--- weather (bot.log)";  tail -n 6 "$D/bot.log"
-echo "--- crypto (crypto.log)"; tail -n 6 "$D/crypto.log"
+for f in ask maker crypto; do echo "--- $f.log"; tail -n 4 "$D/$f.log"; done
 echo "Stop: bash start_all.sh stop   |   Look: bash start_all.sh logs   |   Is it up: bash start_all.sh status"
