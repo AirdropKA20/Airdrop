@@ -400,12 +400,15 @@ def outcomes(slugs, path=None):
         cache = {}
     t = now()
     need = [s for s in dict.fromkeys(slugs) if s not in cache and parse_slug(s)[2] + parse_slug(s)[1] * 60 < t - 60]
+    failed = 0
     for i in range(0, len(need), 15):
         try:
             evs = http_get(GAMMA + "/events?" + "&".join("slug=" + s for s in need[i:i + 15]))
-        except Exception as e:
-            print("outcomes:", str(e)[:80])
-            break
+        except Exception as e:                          # a flaky phone connection: skip this batch, try the next ones
+            if not failed:
+                print("outcomes:", str(e)[:80])
+            failed += len(need[i:i + 15])
+            continue
         for e in evs:
             m = (e.get("markets") or [None])[0]
             try:
@@ -415,6 +418,8 @@ def outcomes(slugs, path=None):
             # a market still trading can show 0.99+ in its last seconds: only a closed one is settled
             if m and m.get("closed") and len(pr) == 2 and max(pr) > 0.99:
                 cache[e["slug"]] = 1 if pr[0] > 0.5 else 0
+    if failed:
+        print(f"outcomes: {failed} windows could not be checked just now (network); run it again to fill them in")
     if need:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
@@ -626,7 +631,7 @@ class Bot:
 
     def say_row(self, r):
         k = r["up"] if r["side"] == "up" else r["dn"]
-        tag = r.get("status") or (f"blocked: {r['why']}" if r["act"] == "skip" else "LIVE" if r["live"] else "watch")
+        tag = r.get("status") or (f"blocked: {r['why']}" if r["act"] == "skip" else "LIVE" if r["live"] else "watch only: NO ORDER SENT")
         why = ", ".join(f"{n} {v:+.2f}" for n, v in (r.get("why_x") or []))
         mk = f"market {r['mid']:.2f}, " if r.get("mid") is not None else ""
         print(f"{time.strftime('%H:%M', time.gmtime(r['ts']))} {r['coin']} {r['tf']}m+{r['off']} {r['side'].upper()} ask {k[2]:.2f} "
@@ -845,7 +850,7 @@ def report(cfg, days=None):
             rule_txt = f"the market's price plus the indicators' correction x{cfg.shrink:g}"
         else:
             rule_txt = f"the model's own price (indicator correction x{cfg.shrink:g})"
-        print(f"\nB) Paper trades, rule '{cfg.rule}': {rule_txt}; buy when chance - ask - fee >= {cfg.min_edge * 100:g}c,")
+        print(f"\nB) PAPER trades (no real money moved), rule '{cfg.rule}': {rule_txt}; buy when chance - ask - fee >= {cfg.min_edge * 100:g}c,")
         print(f"   spread <= {cfg.max_spread * 100:g}c, ask {cfg.ask_min:.2f}-{cfg.ask_max:.2f}, baseline within {cfg.max_gap * 100:g}c of the market. "
               f"One bet per window (the first decision minute that qualifies)")
         print(f"   at the logged asking price, {cfg.shares} shares, taker fee included.")
