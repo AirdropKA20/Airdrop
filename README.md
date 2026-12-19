@@ -439,6 +439,15 @@ together, so a second one only doubles the same risk), at most 10 a day, and
 stops for the day at `CRYPTO_LATE_LOSS_STOP` ($4) of settled late losses, which
 means after the first loss.
 
+**Refused orders.** In the last minute the book is thin, and Polymarket often answers a
+fill-or-kill buy with "order couldn't be fully filled" (nothing is bought). In the first
+two days 13 of 24 real attempts were refused; of those 13, 12 would have won. So after
+such a refusal the bot reads both books again and, if the rule still says buy with the
+fresh ask (same edge, ask and spread limits), tries again, at most `CRYPTO_LATE_RETRIES`
+(2) more times and only while 8 s or more are left. It never retries any other error
+(a timeout might have gone through), and the price is never raised past what the edge
+rule allows. The log row says `(try 2)` for such a fill.
+
 **What the real prices say (read this):**
 
 | test | result |

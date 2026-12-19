@@ -58,6 +58,7 @@ Settings (.env, all optional):
     CRYPTO_LATE_MKT_MIN=0.80   the market's own price for that side must be at least this (it must agree)
     CRYPTO_LATE_SHARES=5 CRYPTO_LATE_DAILY_MAX=10 CRYPTO_LATE_LOSS_STOP=4 CRYPTO_LATE_MAX_OPEN=1 CRYPTO_LATE_PER_TICK=1
     CRYPTO_LATE_MAX_LAG=10  skip a coin whose newest trade is older than this many seconds
+    CRYPTO_LATE_RETRIES=2   when the exchange refuses a fill-or-kill order (nothing bought), read the book again and try again this often
 Create a file named STOP in ~/weather_no_data/ to block all new orders (same file as the weather bot).
 Winners are NOT paid out by themselves: claim them on polymarket.com (Portfolio -> Claim).
 """
@@ -128,7 +129,7 @@ def make_cfg(env):
         late_ask_max=f("CRYPTO_LATE_ASK_MAX", 0.985), late_mkt_min=f("CRYPTO_LATE_MKT_MIN", 0.80),
         late_shares=int(f("CRYPTO_LATE_SHARES", 5)), late_daily_max=int(f("CRYPTO_LATE_DAILY_MAX", 10)),
         late_loss_stop=f("CRYPTO_LATE_LOSS_STOP", 4), late_max_open=int(f("CRYPTO_LATE_MAX_OPEN", 1)),
-        late_per_tick=int(f("CRYPTO_LATE_PER_TICK", 1)), late_max_lag=f("CRYPTO_LATE_MAX_LAG", 10),
+        late_per_tick=int(f("CRYPTO_LATE_PER_TICK", 1)), late_max_lag=f("CRYPTO_LATE_MAX_LAG", 10), late_retries=int(f("CRYPTO_LATE_RETRIES", 2)),
         coins=[c.strip().lower() for c in str(env.get("CRYPTO_COINS", "btc,eth,sol,xrp,hype")).split(",") if c.strip()],
         tfs=[int(x) for x in str(env.get("CRYPTO_TFS", "5,15")).split(",") if x.strip()],
         live_tfs=[int(x) for x in str(env.get("CRYPTO_LIVE_TFS", "5")).split(",") if x.strip()],
@@ -887,10 +888,25 @@ class Bot:
             if cost > bal:
                 r["act"], r["why"] = "skip", f"balance ${bal:.2f} < ${cost:.2f}"
                 continue
-            try:
-                resp = self.broker.buy(mi[side], limit, size, mi["neg"])
-            except Exception as e:
-                r["act"], r["why"], r["status"] = "skip", f"order failed: {str(e)[:80]}", "NOT FILLED"
+            tries, resp, failed = 0, None, ""
+            while resp is None:
+                tries += 1
+                try:
+                    resp = self.broker.buy(mi[side], limit, size, mi["neg"])
+                except Exception as e:
+                    failed = str(e)
+                    # A refused fill-or-kill order bought nothing, so trying again cannot buy twice. Any other error
+                    # (a timeout, say) might have gone through: no second try for those.
+                    if "fully filled" not in failed or tries > c.late_retries or r["end"] - now() < 8:
+                        break
+                    q = self.late_requote(r, mi, side, size, bal)
+                    if isinstance(q, str):
+                        failed = f"try {tries} refused, then: {q}"
+                        break
+                    limit = q
+                    resp = None
+            if resp is None:
+                r["act"], r["why"], r["status"] = "skip", f"order failed: {failed[:80]}", "NOT FILLED"
                 continue
             resp = resp if isinstance(resp, dict) else {"raw": str(resp)}
             if not (resp.get("success") and str(resp.get("status") or "").lower() == "matched"):
@@ -909,7 +925,22 @@ class Bot:
             placed += 1
             self.late_bets += 1
             r["status"], r["placed"] = "FILLED", True
-            r["why"] = f"{shares:g} sh @ {paid / shares:.3f} = ${paid:.2f}"
+            r["why"] = f"{shares:g} sh @ {paid / shares:.3f} = ${paid:.2f}" + (f" (try {tries})" if tries > 1 else "")
+
+    def late_requote(self, r, mi, side, size, bal):
+        """After a fill-or-kill refusal (nothing was bought): read both books again. Returns the new limit price when the late
+        rule, run on the fresh books with the same z, still says buy; otherwise the reason it no longer does."""
+        try:
+            bk = books([mi["up"], mi["dn"]])
+        except Exception as e:
+            return f"book unreadable: {str(e)[:30]}"
+        ev = late_decide(r["z"], bk.get(mi["up"]), bk.get(mi["dn"]), mi["rate"], self.cfg, mi["min_size"], mi["accepting"], r.get("lag"))
+        if ev["act"] != "buy-" + side:
+            return ev["why"] or "no longer qualifies"
+        limit = round(math.ceil(ev["ask"] / mi["tick"] - 1e-9) * mi["tick"], 2)
+        if round(size * limit, 2) > bal:
+            return f"balance ${bal:.2f} too small"
+        return limit
 
     @staticmethod
     def pnl_of(x, outc):
