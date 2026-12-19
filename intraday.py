@@ -170,6 +170,7 @@ LOW_START_HOUR = 10   # daily lows (LOW_START_HOUR in .env). Same replay: from 1
 END_HOUR = 23
 CITIES = set()        # trade only these cities (empty = all); live.py: CITIES in .env, e.g. london,miami-low
 SKIP_CITIES = set()   # never trade these (live.py: SKIP_CITIES in .env)
+SKIP_LOWS = True      # never trade "lowest temperature" markets (-low): the daily low can still fall in the evening (live.py: SKIP_LOWS=no to allow)
 # The cities where, over a year of airport reports (Dec 2025 - Nov 2026), the model's sure calls were wrong
 # at most 1.5% of the time (and at most 2% in Dec-Feb). CITIES=stable in .env means these.
 STABLE_CITIES = {
@@ -198,7 +199,7 @@ def scan_today(verbose=True):
         c = cal.get(city)
         if not (city and d and st in w.STATIONS and st != "HKO" and c and c.get("tz")):
             continue
-        if (CITIES and city not in CITIES) or city in SKIP_CITIES:
+        if (CITIES and city not in CITIES) or city in SKIP_CITIES or (SKIP_LOWS and city.endswith("-low")):
             continue
         now_l = w.local_now(c["tz"])
         first = LOW_START_HOUR if city.endswith("-low") else START_HOUR
@@ -330,7 +331,7 @@ def bucket_models(verbose=True):
         c = cal.get(city)
         if not (city and d and st in w.STATIONS and st != "HKO" and c and c.get("tz")):
             continue
-        if (CITIES and city not in CITIES) or city in SKIP_CITIES:
+        if (CITIES and city not in CITIES) or city in SKIP_CITIES or (SKIP_LOWS and city.endswith("-low")):
             continue
         now_l = w.local_now(c["tz"])
         first = LOW_START_HOUR if city.endswith("-low") else START_HOUR
@@ -342,7 +343,7 @@ def bucket_models(verbose=True):
             print(f"  CITIES / SKIP_CITIES in .env: no such city (check the spelling): {', '.join(unknown)}")
         print(f"{len(todays)} markets are on their own day right now"
               f"{' (only cities listed in CITIES)' if CITIES else ''}"
-              f"{', skipping the cities in SKIP_CITIES' if SKIP_CITIES else ''}.")
+              f"{', skipping the cities in SKIP_CITIES' if SKIP_CITIES else ''}{', skipping all lows markets (SKIP_LOWS)' if SKIP_LOWS else ''}.")
     if not todays:
         return []
     obs = recent_metars([t[3] for t in todays])

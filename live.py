@@ -122,6 +122,7 @@ def city_set(text):
 
 it.CITIES = city_set(ENV.get("CITIES", ""))
 it.SKIP_CITIES = city_set(ENV.get("SKIP_CITIES", ""))
+it.SKIP_LOWS = ENV.get("SKIP_LOWS", "yes").lower() != "no"   # lowest-temperature markets: the low can still fall in the evening
 
 
 def cities_line():
@@ -133,6 +134,8 @@ def cities_line():
         line = "Cities: all"
     if it.SKIP_CITIES:
         line += f"; skipping {len(it.SKIP_CITIES)}: {', '.join(sorted(it.SKIP_CITIES))}"
+    if it.SKIP_LOWS:
+        line += "; no lowest-temperature (-low) markets"
     return line
 LOSS_STOP = float(ENV.get("LOSS_STOP", 10))             # daily loss cap: today's fills down this much -> pause
 ORDERS_STATE = os.path.join(w.HOME, f"maker_orders{'_' + TAG if TAG else ''}.json")

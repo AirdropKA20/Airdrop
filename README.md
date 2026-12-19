@@ -273,6 +273,7 @@ With the newest forecasts instead of the day-before ones: +1.70, -0.07 and
 | `MAKER_YES` / `MAKER_NO` | 0.85 / 0.85 | how sure the model must be |
 | `MAKER_MIN` / `MAKER_MAX` | 0.20 / 0.65 | price band |
 | `START_HOUR` / `LOW_START_HOUR` | 14 / 10 | local hour from which today's highs / lows are traded |
+| `SKIP_LOWS` | yes | `yes` = never trade "lowest temperature" (`-low`) markets. The day's low can still fall in the evening: a Beijing bet on a low of -8 C (bought in the morning, when -8 had been reached) lost when the airport read -9 C at 23:00. Highs have the same risk in the afternoon, but the bot only starts them from 12:00 |
 | `SKIP_CITIES` | (none; 9 in env.example) | never trade these, comma-separated as in the market links (`denver-low,austin-low`) |
 | `CITIES` | (all) | trade only these, e.g. `london,miami-low`; the word `stable` stands for the 32 most stable cities above |
 | `MAKER_IMPROVE` | 0.01 | bid this much above the best bid |
