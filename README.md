@@ -540,3 +540,11 @@ lists them. **Winners are not paid out by themselves:** claim them on
 polymarket.com (Portfolio, Claim); until then the cash stays locked, so $23
 funds only a handful of 5-share bets between claims. Both bots use the same
 balance.
+
+### Fast looks (optional, separate process): `crypto_fast.py`
+
+Same late rule, same limits, same 5 shares, but it looks every 5 seconds (75, 70, 65, 55, 50, 40, 35, 25, 20, 15 s before the end).
+The main bot's looks (60, 45, 30) stay with `crypto.py`, so together there are about 13 looks per window.
+`crypto.py` is not changed. Start and stop it on its own: `bash start_fast.sh` / `bash start_fast.sh stop` / `status` / `logs`.
+It shares the ledger, so "already bought in this window", the daily limit, the loss stop and the open-bet limit count both bots.
+Set `CRYPTO_FAST_AT=...` to change its looks. Not tested live: more looks should mean more fills, but nobody has measured it.
