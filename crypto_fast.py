@@ -66,6 +66,43 @@ def single_instance():
     _LOCK = f
 
 
+FAST_BETS = os.path.join(C.HOME, "crypto_fast_bets.jsonl")
+
+
+def tag_new_rows(n0):
+    """Copy the ledger rows this bot just wrote into its own file, so its results can be shown separately."""
+    new = [x for x in C.read_jsonl(C.LEDGER)[n0:] if x.get("status") == "filled" and x.get("rule") == "late"]
+    if new:
+        C.append_jsonl(FAST_BETS, new)
+
+
+def report():
+    rows = C.read_jsonl(FAST_BETS) if os.path.exists(FAST_BETS) else []
+    if not rows:
+        print("The fast bot has no tagged real bet yet (only bets made after this version started are counted).")
+        return
+    out = C.outcomes([x["slug"] for x in rows])
+    n = w = op = 0
+    pnl = claim = 0.0
+    print("Fast bot, real bets:")
+    for x in sorted(rows, key=lambda x: x["ts"]):
+        res = out.get(x["slug"])
+        if res is None:
+            op += 1
+            tag, p = "open", None
+        else:
+            won = (res == 1) == (x["side"] == "up")
+            p = (x["shares"] - x["cost"]) if won else -x["cost"]
+            n += 1
+            w += won
+            pnl += p
+            claim += x["shares"] if won else 0
+            tag = "WON" if won else "LOST"
+        print(f"   {x['ts'][5:16].replace('T', ' ')} {x['coin']} {x.get('left') or 0:.0f}s {x['side'].upper():4s} {x['shares']:g} sh @ {x['price']:.3f}  "
+              f"{tag:4s} {'' if p is None else f'{p:+.2f}'}")
+    print(f"   settled {n}, won {w} ({100 * w / n if n else 0:.0f}%), P&L before fees {pnl:+.2f}$, {op} open, to claim up to ${claim:.2f}")
+
+
 def main_loop(cfg):
     def _term(*_):
         raise KeyboardInterrupt
@@ -104,7 +141,9 @@ def main_loop(cfg):
                 continue
             try:
                 signal.alarm(25)
+                n0 = len(C.read_jsonl(C.LEDGER))
                 bot.late_round(tf, end, L)
+                tag_new_rows(n0)
             except KeyboardInterrupt:
                 raise
             except BaseException as e:
@@ -124,7 +163,9 @@ def main_loop(cfg):
 if __name__ == "__main__":
     CFG = make_fast_cfg()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
-    if cmd == "check":
+    if cmd == "report":
+        report()
+    elif cmd == "check":
         C.check(CFG)
     else:
         single_instance()

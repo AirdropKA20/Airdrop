@@ -547,4 +547,5 @@ Same late rule, same limits, same 5 shares, but it looks every 5 seconds (75, 70
 The main bot's looks (60, 45, 30) stay with `crypto.py`, so together there are about 13 looks per window.
 `crypto.py` is not changed. Start and stop it on its own: `bash start_fast.sh` / `bash start_fast.sh stop` / `status` / `logs`.
 It shares the ledger, so "already bought in this window", the daily limit, the loss stop and the open-bet limit count both bots.
+Its own results: `python crypto_fast.py report` (counts only bets made after this version was installed).
 Set `CRYPTO_FAST_AT=...` to change its looks. Not tested live: more looks should mean more fills, but nobody has measured it.
