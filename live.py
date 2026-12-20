@@ -265,6 +265,23 @@ def ledger():
     return rows
 
 
+def held_markets(resting=True):
+    """Market ids already bought (any bot, from the shared ledger) and, if
+    resting, markets with a resting order in any bot's state file. Keeps the
+    ask and maker bots from buying the same market twice."""
+    import glob
+    ids = {str(r["market_id"]) for r in ledger()
+           if r.get("status") == "filled" and r.get("market_id") is not None}
+    if resting:
+        for p in glob.glob(os.path.join(w.HOME, "maker_orders*.json")):
+            try:
+                for o in json.load(open(p)).get("orders", {}).values():
+                    ids.add(str(o["market_id"]))
+            except Exception:
+                pass
+    return ids
+
+
 def record(row):
     os.makedirs(w.HOME, exist_ok=True)
     with open(LEDGER, "a") as f:
@@ -710,10 +727,14 @@ def maker_once(verbose=True):
         print(halt)
 
     # 5) new orders, most confident first
+    held_filled = held_markets(resting=False)
+    live_keys = {o["key"] for o in state["orders"].values()}
     for key, q in sorted(((k, v) for k, v in quotes.items() if v), key=lambda kv: -kv[1][2]):
         b, side, p, price, bid, ask, tick = q
         if key in entered:
             continue
+        if str(b["market_id"]) in held_filled and key not in live_keys:
+            continue  # the other bot already bought this market
         tag = f"{side} {b['city']} {b['date']} {b['bucket']}"
         if halt:
             break
@@ -819,11 +840,12 @@ def ask_once(verbose=True):
 
     # 1) what the model is sure about, and what the market asks for it
     buckets = it.bucket_models(verbose)
+    held = held_markets()
     want = {}
     for b in buckets:
         for side, p in (("YES", b["p_yes"]), ("NO", 1 - b["p_yes"])):
             key = f"{b['market_id']}:{side}"
-            if p >= ASK_P and key not in entered:
+            if p >= ASK_P and key not in entered and str(b["market_id"]) not in held:
                 want[key] = (b, side, round(p, 4))
     quotes, outside, check = {}, [], []
     for key, (b, side, p) in want.items():
