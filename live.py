@@ -1208,7 +1208,7 @@ def report(days_back=10):
                 continue
             if len(pr) == 2 and max(pr) > 0.99:
                 res[str(m["id"])] = pr[0] < 0.5  # True = NO won
-    by_day, kinds, lines, conf = {}, {}, [], []
+    by_day, kinds, lines, conf, cities = {}, {}, [], [], {}
     tot = {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0, "open_cost": 0.0, "spent": 0.0}
     for r in sorted(rows, key=lambda r: r["ts"]):
         nw = res.get(str(r["market_id"]))
@@ -1226,7 +1226,7 @@ def report(days_back=10):
         if won is not None and pn is not None:
             conf.append((pn, r["price"], won, pnl))
         groups = [tot]
-        for key, bucket in ((r["ts"][:10], by_day), (kind, kinds)):
+        for key, bucket in ((r["ts"][:10], by_day), (kind, kinds), (r["city"], cities)):
             groups.append(bucket.setdefault(key, {"n": 0, "won": 0, "lost": 0, "open": 0, "pnl": 0.0,
                                                   "open_cost": 0.0, "spent": 0.0}))
         for t in groups:
@@ -1244,10 +1244,11 @@ def report(days_back=10):
         for k, d in sorted(groups.items()):
             done = d["won"] + d["lost"]
             wr = f"{100 * d['won'] / done:3.0f}%" if done else "  - "
-            print(f"  {k:10s} bets {d['n']:3d}  won {d['won']:2d} lost {d['lost']:2d} open {d['open']:2d}  win {wr}  "
+            print(f"  {k:14s} bets {d['n']:3d}  won {d['won']:2d} lost {d['lost']:2d} open {d['open']:2d}  win {wr}  "
                   f"settled P&L {d['pnl']:+7.2f}  spent ${d['spent']:.2f}  still open ${d['open_cost']:.2f}")
     show("By day placed:", by_day)
     show("By type:", kinds)
+    show("By city:", cities)
     if conf:
         print("\nDoes the model's confidence predict the result? (settled bets)")
         for lo, hi, name in ((0, 0.80, "under 80%"), (0.80, 0.90, "80-90%"), (0.90, 0.95, "90-95%"),
