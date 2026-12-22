@@ -549,3 +549,8 @@ The main bot's looks (60, 45, 30) stay with `crypto.py`, so together there are a
 It shares the ledger, so "already bought in this window", the daily limit, the loss stop and the open-bet limit count both bots.
 Its own results: `python crypto_fast.py report` (counts only bets made after this version was installed).
 Set `CRYPTO_FAST_AT=...` to change its looks. Not tested live: more looks should mean more fills, but nobody has measured it.
+
+### Loss tracker: `python losses.py`
+
+Lists every lost real late bet (coin, seconds left, price, sigma, our chance) and the win rate by look time, coin, price and sigma.
+Run it after each loss, or once a day, to see where the losses come from.

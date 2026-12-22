@@ -789,7 +789,9 @@ class Bot:
         pnl = sum(self.pnl_of(x, outc) for x in todays if x["slug"] in outc)
         if pnl <= -c.late_loss_stop:
             return f"daily loss stop ({pnl:+.2f})"
-        if sum(1 for x in mine if x["slug"] not in outc and x["end"] > T - 600) >= c.late_max_open:
+        # A bet whose result is not known yet counts as open for an hour (it used to be 10 minutes): if the result check
+        # failed or the market settled late, the loss stop could not see that loss and the next bet went through.
+        if sum(1 for x in mine if x["slug"] not in outc and x["end"] > T - 3600) >= c.late_max_open:
             return f"{c.late_max_open} late bets still open (limit)"
         if any(x["slug"] == r["slug"] for x in led):
             return "already bought in this window"
