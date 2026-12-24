@@ -106,6 +106,11 @@ ASK_EDGE = float(ENV.get("ASK_EDGE", 0.05))  # ... and the model's chance is at 
 ASK_SLIP = float(ENV.get("ASK_SLIP", 0.01))  # when the best ask is thin, pay up to this much above it
 # local hour from which today's highs / lows are traded (until 23:00)
 it.START_HOUR = int(ENV.get("START_HOUR", it.START_HOUR))
+# forecast models to blend (comma-separated Open-Meteo names); empty = the default six. e.g. MODELS=icon_seamless,gfs_seamless
+_models = [m.strip() for m in ENV.get("MODELS", "").split(",") if m.strip()]
+if _models:
+    w.MODELS[:] = _models
+    print("Forecast models:", ", ".join(_models))
 it.LOW_START_HOUR = int(ENV.get("LOW_START_HOUR", it.LOW_START_HOUR))
 # trade only these cities / never these, comma-separated as in the market links (london, miami-low ...);
 # the word "stable" in CITIES stands for the 32 most steady cities (intraday.STABLE_CITIES)
